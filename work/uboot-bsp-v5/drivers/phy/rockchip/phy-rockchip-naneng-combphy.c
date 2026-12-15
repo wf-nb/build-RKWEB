@@ -389,8 +389,17 @@ static int rockchip_combphy_parse_dt(struct udevice *dev,
 
 	ret = reset_get_by_name(dev, "combphy", &priv->phy_rst);
 	if (ret) {
-		dev_err(dev, "no phy reset control specified\n");
-		return ret;
+		/*
+		 * 名字对不上不等于没有复位：上游 rk356x-base.dtsi 里这颗复位
+		 * 叫 "phy"（resets = <&cru SRST_PIPEPHY2>; reset-names = "phy"），
+		 * 只有按名字取会失败，probe 直接 -ENODEV，连带 pcie2x1 报
+		 * "failed to get pcie phy (ret=-19)"。按索引兜底一次。
+		 */
+		ret = reset_get_by_index(dev, 0, &priv->phy_rst);
+		if (ret) {
+			dev_err(dev, "no reset control specified\n");
+			return ret;
+		}
 	}
 
 	if (!dev_read_u32_array(dev, "rockchip,pcie1ln-sel-bits",

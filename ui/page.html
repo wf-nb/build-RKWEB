@@ -312,7 +312,7 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
   </div>
 
   <div class="foot">
-    <span id="ftUboot">U-Boot —</span> · <span id="ftRkweb">rkweb —</span> · 作者：CAI
+    <span id="ftUboot">U-Boot —</span> · <span id="ftRkweb">rkweb —</span> · 作者：CAI &amp; NateF
   </div>
 </div>
 <script>
@@ -889,7 +889,9 @@ function renderSkip() {
   const t = currentTarget();
   if (!t) { el('skip').textContent = ''; return; }
   if (!t.skip || !t.skip.length) {
-    el('skip').textContent = '该设备没有受保护区，整盘都会被写入';
+    el('skip').textContent = t.self
+      ? '该设备没有受保护区，整盘都会被写入'
+      : '不是引导器所在的设备，没有受保护区，整盘都会被写入';
     return;
   }
   const parts = t.skip.map(([off, len]) => `${hex(off)}…${hex(off + len)} (${fmt(len)})`);
@@ -1070,19 +1072,19 @@ async function start() {
   el('log').textContent = '';
 
   /* 整段都在保护区里时保留模式等于什么都不写，直接改成覆盖 */
-  if (!skip && !map && preserve && fullyProtected(t, offset, size)) {
+  if (t.self && !skip && !map && preserve && fullyProtected(t, offset, size)) {
     preserve = 0;
     log('写入范围整段落在保护区里（保留模式下等于不写），已自动切换成覆盖');
   }
 
-  /* GPT 整盘镜像：没勾“保留当前 U-Boot”就一定整段覆盖，别让保留模式把引导器挡在外面 */
-  if (imgInfo && imgInfo.gpt && !skip && !map && preserve) {
+  /* GPT 整盘镜像 + 刷的是引导器所在那块盘：没勾“保留当前 U-Boot”就整段覆盖 */
+  if (t.self && imgInfo && imgInfo.gpt && !skip && !map && preserve) {
     preserve = 0;
     log('已取消“保留当前 U-Boot”，按整段覆盖写入（含引导器区）');
   }
 
-  /* 会写进当前 U-Boot 保护区、又没有保留勾选时，明确确认一次 */
-  const hitsLoader = (t.skip || []).some(([o, l]) => o < offset + size && offset < o + l);
+  /* 会写进当前 U-Boot 保护区、又没有保留勾选时，明确确认一次（只对自己那块盘） */
+  const hitsLoader = t.self && (t.skip || []).some(([o, l]) => o < offset + size && offset < o + l);
   const keepLoader = !!(imgInfo && imgInfo.gpt && el('keepuboot').checked && offset === 0);
   if (!map && hitsLoader && !keepLoader && !preserve) {
     if (!confirm('这次写入会连当前运行的 U-Boot 一起覆盖，板子将改由镜像自带的引导器启动。继续？')) return;
@@ -1103,7 +1105,10 @@ async function start() {
 
   log(`开始刷写 ${file.name} → ${t.id} @ ${hex(offset)} (${fmt(size)})`);
   if (skip) log(`保留区：${skip}`);
-  else if (!map && !preserve) log('整段覆盖：镜像自带的引导器会替换当前 U-Boot');
+  else if (!map && !preserve) {
+    log(t.self ? '整段覆盖：镜像自带的引导器会替换当前 U-Boot'
+               : `整段覆盖：${t.label} 上原有的分区表与数据会被覆盖（不影响 SPI 里的 U-Boot）`);
+  }
   if (map) log(`散列写入 ${map.split(',').length} 段：${map}`);
   const offParts = (!map && imgInfo && imgInfo.parts)
     ? imgInfo.parts.filter((p) => p.sel === false) : [];

@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * NSY-G68-Plus 在 rkweb 下的 U-Boot 增补。
+ *
+ * 通过 CONFIG_DEVICE_TREE_INCLUDES 追加在 rk3568-nsy-g68-plus.dts 的预处理尾部，
+ * 这时 SoC 节点已经全部展开，可以对它们做最后覆盖。
+ */
+
+/ {
+	/*
+	 * rkweb 的控制节点，board/rockchip/rkdev 里的驱动按 compatible 匹配。
+	 *
+	 * 这块板**没有 eMMC，也没有 SD**：唯一板载介质是 32MB SPI NOR，
+	 * U-Boot 自己就住在 NOR 里（idblock @0x0，FIT @0x800000，env @0xf00000）。
+	 *
+	 *  targets : 网页上只允许 nvme0（M.2）和 usb0（USB3），没有 mmc0
+	 *  没有 self / protect：
+	 *    self 是"U-Boot 自己所在的那块 blk 设备"，保护区只在对 self 写入时生效
+	 *    （rkweb_write.c:rkweb_job_on_self）。SPI NOR 不是 blk 设备、rkweb 的
+	 *    web 刷机也写不到它，所以 self 留空、protect 也就没有意义；留着反而会
+	 *    在 NVMe 上把前 16MB 锁死，导致正常系统镜像刷不进去。
+	 *  window  : 网页分块写入的窗口，1MB
+	 */
+	rkdev-web {
+		bootph-all;
+		compatible = "rkdev,web";
+		targets = "nvme0", "usb0";
+		port = <80>;
+		window = <0x100000>;
+	};
+
+	/*
+	 * SFC 必须有一个 spiN 别名，否则 DM 给它的 seq 是 -1，
+	 * spl_spi_load_image() 里 spi_flash_probe_bus_cs(CONFIG_SF_DEFAULT_BUS=0, ...)
+	 * 走 uclass_get_device_by_seq(UCLASS_SPI, 0) 直接报
+	 *     Invalid bus 0 (err=-19) / SPI probe failed / Error: -19
+	 * 实测就是这行把 SPL 卡死的（驱动本身 bind、probe 都正常）。
+	 */
+	aliases {
+		spi0 = &sfc;
+	};
+};
+
+/*
+ * SFC（SPI NOR）要在 SPL 里就能用：BootROM 从 NOR 0x0 读 idblock 起 SPL，
+ * SPL 再从 NOR 0x800000 读 u-boot FIT（CONFIG_SYS_SPI_U_BOOT_OFFS）。
+ * 节点不标 bootph 的话 DM 在 SPL 阶段不会 bind 它，spi_flash_probe 直接失败。
+ */
+&sfc {
+	status = "okay";
+	bootph-pre-ram;
+	bootph-some-ram;
+
+	flash@0 {
+		bootph-pre-ram;
+		bootph-some-ram;
+	};
+};
+
+/*
+ * 没有 eMMC：sdhci 关掉，省得 SPL/proper 去 probe 一个不存在的控制器
+ * （rk356x-u-boot.dtsi 里 mmc0 别名指向它，probe 失败只会多几行报错，
+ * 但也没必要留着）。
+ */
+&sdhci {
+	status = "disabled";
+};
+
+
+/*
+ * RTL8367S 的复位脚（GPIO1_B0）。
+ *
+ * 原厂内核 dts 把它挂在 gmac0 的 snps,reset-gpio 上；U-Boot 的 dwc_eth_qos 只认
+ * phy-reset-gpios，而那条路是给真 PHY 用的（request 时就按“有效电平”把脚拉低，
+ * 只有 Tegra 的 start_resets 会再放开），拿它驱动交换机等于把芯片一直按在复位里。
+ *
+ * 这里改用 gpio-hog：gpio1 绑定时直接把脚拉到无效电平（高），交换机退出复位，
+ * 之后就是 RTL8367S 自己的默认配置 —— 五个口同一个 VLAN 的哑交换机，gmac0 以
+ * fixed-link 1000M 挂上去就行，U-Boot 不需要 DSA。
+ *
+ * GPIO_ACTIVE_HIGH 是故意的：output-high 对应物理高电平。
+ */
+&gpio1 {
+	rtl8367s-reset-hog {
+		gpio-hog;
+		gpios = <RK_PB0 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "rtl8367s-reset";
+	};
+};
+
+&pinctrl {
+	gmac0_rst: gmac0-rst {
+		rockchip,pins = <1 RK_PB0 RK_FUNC_GPIO &pcfg_pull_none>;
+	};
+};
+
+/* 把复位脚固定切成 GPIO：即使某处 pinctrl 把它改成别的功能，gmac0 probe 时
+ * 也会再掰回来。 */
+&gmac0 {
+	pinctrl-0 = <&gmac0_miim &gmac0_tx_bus2 &gmac0_rx_bus2
+		     &gmac0_rgmii_clk &gmac0_rgmii_bus &gmac0_rst>;
+};
+
+/*
+ * PCIe 3.0 的 3 条 lane 在这块板上是拆开用的：pcie3x1 + pcie3x2 各 1 条
+ * （内核 dts 里 pcie30phy 的 data-lanes = <1 2>）。
+ *
+ * U-Boot 的 phy-rockchip-snps-pcie3 不看 data-lanes，只认控制器上的
+ * "rockchip,bifurcation" 布尔量，没有它 phy 还按 2+1 走，两条 x1 链路都训不起来
+ * （原厂注释里说的“开了就挂死”就是这个）。所以两个控制器都标上。
+ */
+&pcie3x1 {
+	rockchip,bifurcation;
+};
+
+&pcie3x2 {
+	rockchip,bifurcation;
+};
+
+/*
+ * 这块板没有 HDMI/eDP/DSI，VOP 在 U-Boot 里没有意义：
+ * 关掉以后 rkweb_fb_init() 只会打印一行 "no video device"，交接前也不会去碰
+ * VOP，省掉内核 vop2 起来时读半初始化寄存器的那类 SError。
+ */
+&vop {
+	status = "disabled";
+};
+
+&vop_mmu {
+	status = "disabled";
+};

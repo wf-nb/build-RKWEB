@@ -153,6 +153,46 @@ static void rkweb_pci_report(void)
 static void rkweb_pci_report(void) { }
 #endif
 
+/*
+ * PCIe 主控的 compatible 每个 SoC 都不一样，而 DM 扫描阶段这些节点不会自己
+ * 绑进 UCLASS_PCI（见下面 UCLASS_NVME 里的说明），只能按 compatible 手动找。
+ * 少列一个，那个 SoC 上的 M.2/NVMe 就永远刷不出来：
+ *   rk3568 / rk3576 : rockchip,rk3568-pcie / rockchip,rk3576-pcie
+ *   rk3588          : rockchip,rk3588-pcie
+ *
+ * SPL 里没有 PCI，这张表只在 U-Boot 本体用得上；不 gate 住，
+ * SPL 会报 -Werror=unused-const-variable。
+ */
+#if CONFIG_IS_ENABLED(PCI)
+static const char *const rkweb_pcie_compat[] = {
+	"rockchip,rk3568-pcie",
+	"rockchip,rk3576-pcie",
+	"rockchip,rk3588-pcie",
+};
+#endif
+
+/*
+ * 本次启动是否已经完整探测过一轮（boot order 或上一次本函数做的）。
+ *
+ * 网页起来时的目标列表只要枚举现成的块设备就够了：没插盘时再跑一次
+ * "usb reset"（三条总线重新枚举）+ "pci enum / nvme scan"（没接设备的那条
+ * 控制器再白等 500ms 重训），实测多花三四秒，日志里还会再刷一遍
+ * "pcie@fe280000: no pcie device"。
+ */
+static bool g_scanned;
+
+void rkweb_note_scan(void)
+{
+	g_scanned = true;
+}
+
+/* 网页「重新扫描设备」：清缓存，真去再探一遍（后插的 U 盘靠这条） */
+void rkweb_target_rescan(void)
+{
+	g_scanned = false;
+	rkweb_target_scan(NULL);
+}
+
 void rkweb_target_scan(const char *only)
 {
 	struct rkweb *w = &g_rkweb;
@@ -163,12 +203,17 @@ void rkweb_target_scan(const char *only)
 		int hwpart;
 	} seen[RKWEB_MAX_TARGETS];
 	int i, nseen = 0, usb_seq = 0;
+	bool repeat = (!only && g_scanned);
+
 
 	w->ntgt = 0;
 	w->self = -1;
 
 	/* let every enabled interface enumerate its media once */
-	for (i = 0; i < ARRAY_SIZE(ifaces); i++) {
+	if (repeat)
+		puts("rkweb: 本次启动已探测过，只枚举现有块设备\n");
+
+	for (i = 0; i < ARRAY_SIZE(ifaces) && !repeat; i++) {
 		int ret;
 
 		if (!rkweb_scan_want(ifaces[i].name, only))
@@ -184,31 +229,34 @@ void rkweb_target_scan(const char *only)
 			struct udevice *bus, *dev;
 			ofnode node;
 			int npci = 0;
+			int c;
 
 			uclass_probe_all(UCLASS_PHY);
 			uclass_probe_all(UCLASS_REGULATOR);
 
-			for (node = ofnode_by_compatible(ofnode_null(),
-							 "rockchip,rk3588-pcie");
-			     ofnode_valid(node);
-			     node = ofnode_by_compatible(node,
-							 "rockchip,rk3588-pcie")) {
-				int br;
+			for (c = 0; c < ARRAY_SIZE(rkweb_pcie_compat); c++) {
+				for (node = ofnode_by_compatible(ofnode_null(),
+								 rkweb_pcie_compat[c]);
+				     ofnode_valid(node);
+				     node = ofnode_by_compatible(node,
+								 rkweb_pcie_compat[c])) {
+					int br;
 
-				if (!ofnode_is_enabled(node)) {
-					printf("rkweb: pcie %s disabled, skip\n",
-					       ofnode_get_name(node));
-					continue;
+					if (!ofnode_is_enabled(node)) {
+						printf("rkweb: pcie %s disabled, skip\n",
+						       ofnode_get_name(node));
+						continue;
+					}
+					dev = NULL;
+					br = lists_bind_fdt(gd->dm_root, node, &dev,
+							    NULL, false);
+					printf("rkweb: pcie %s bind -> %d dev %s\n",
+					       ofnode_get_name(node), br,
+					       dev ? dev->name : "(null)");
+					if (dev)
+						printf("rkweb: pcie %s probe -> %d\n",
+						       dev->name, device_probe(dev));
 				}
-				dev = NULL;
-				br = lists_bind_fdt(gd->dm_root, node, &dev,
-						    NULL, false);
-				printf("rkweb: pcie %s bind -> %d dev %s\n",
-				       ofnode_get_name(node), br,
-				       dev ? dev->name : "(null)");
-				if (dev)
-					printf("rkweb: pcie %s probe -> %d\n",
-					       dev->name, device_probe(dev));
 			}
 			for (uclass_first_device(UCLASS_PCI, &bus); bus;
 			     uclass_next_device(&bus)) {
@@ -228,6 +276,9 @@ void rkweb_target_scan(const char *only)
 		ret = run_command(ifaces[i].probe, 0);
 		printf("rkweb: scan %s -> ret %d\n", ifaces[i].name, ret);
 	}
+
+	if (!only)
+		g_scanned = true;
 
 	uclass_first_device(UCLASS_BLK, &dev);
 	while (dev && w->ntgt < RKWEB_MAX_TARGETS) {
@@ -348,6 +399,72 @@ struct blk_desc *rkweb_target_desc(int idx)
 	return w->tgt[idx].desc;
 }
 
+/*
+ * 按需把 SPI NOR 加进目标列表。
+ *
+ * NOR 的 blk 设备是 sf_probe.c 里
+ *   blk_create_devicef(udev, "mtd_blk", "blk", UCLASS_MTD, ...)
+ * 建出来的，desc->uclass_id 是 UCLASS_MTD；而目标列表只遍历 UCLASS_BLK，
+ * 所以 NOR 从来不在 w->tgt[] 里，self_id（mmc0）在这块板子上又不存在
+ * （U-Boot 自己就在 NOR 上）。结果是网页“Uboot 升级”一进来就
+ * 404 boot device not found 并把连接关掉，浏览器那边上传被打断，
+ * 只看到“连接中断：板卡可能仍在写入”。
+ *
+ * 这里只在真的要用的时候把它补进去，不去动常规扫描，免得网页刷盘页
+ * 多出一个 32 MiB 的 NOR 目标被误选。
+ */
+int rkweb_target_ensure_mtd(void)
+{
+	struct rkweb *w = &g_rkweb;
+	struct blk_desc *found = NULL;
+	struct udevice *dev;
+	int i;
+
+	for (i = 0; i < w->ntgt; i++)
+		if (w->tgt[i].cls == UCLASS_MTD)
+			return i;
+
+	/*
+	 * 不能按 devnum 找。sf_probe.c 建这个块设备用的是
+	 *   blk_create_devicef(udev, "mtd_blk", "blk", UCLASS_MTD,
+	 *                      BLK_MTD_SPI_NOR, 512, 0, &bdev)
+	 * 也就是 desc->devnum = BLK_MTD_SPI_NOR = 2，不是 0。
+	 * 之前用 blk_get_devnum_by_uclass_id(UCLASS_MTD, 0) 永远拿到 NULL，
+	 * /api/uboot 依旧回 404 并把连接关掉，网页那边就一直是
+	 * “连接中断：板卡可能仍在写入”。这里直接遍历 UCLASS_BLK 按
+	 * desc->uclass_id 认设备，不依赖 devnum 的具体取值。
+	 */
+	uclass_first_device(UCLASS_BLK, &dev);
+	while (dev) {
+		struct blk_desc *desc = dev_get_uclass_plat(dev);
+
+		if (desc && desc->uclass_id == UCLASS_MTD && desc->blksz) {
+			if (desc->lba) {
+				found = desc;
+				break;
+			}
+			printf("rkweb: SPI NOR 块设备没有容量信息（lba=0, devnum %d）\n",
+			       desc->devnum);
+		}
+		uclass_next_device(&dev);
+	}
+
+	if (!found) {
+		/* 本构建没开 CONFIG_MTD_BLK，NOR 本来就没有块设备，走 spi_flash 直写 */
+		printf("rkweb: SPI NOR 无块设备（CONFIG_MTD_BLK 未开），用 spi_flash 直写\n");
+		return -ENODEV;
+	}
+	if (w->ntgt >= RKWEB_MAX_TARGETS)
+		return -ENOSPC;
+
+	rkweb_target_add(&w->tgt[w->ntgt], found, "spi", "spi-nor", 0);
+	w->tgt[w->ntgt].hidden = true;
+	printf("rkweb: target %s %llu MiB（SPI NOR，仅用于升级 U-Boot，不进下拉框）\n",
+	       w->tgt[w->ntgt].id, w->tgt[w->ntgt].bytes >> 20);
+
+	return w->ntgt++;
+}
+
 static u64 rkweb_region_end(const struct rkweb_region *r)
 {
 	return r->off + r->len;
@@ -445,6 +562,10 @@ static const char *rkweb_board_name(void)
  * priv->pmugrf 为 NULL，rockchip_sdram_size() 直接空指针崩掉。
  * 这里改成直接读 PMU1GRF（syscon@fd58a000）的 os_reg[2]/os_reg[4]，
  * 和驱动 probe 时算的是一回事：两个通道相加就是整机容量。
+ *
+ * 这段地址只在 RK3588 上有效：rk3568 的 PMU_GRF 在 0xfdc20000，寄存器排布也不
+ * 一样，0xfd58a000 在那颗片子上是空的，读下去会吃一个 data abort。别的 SoC
+ * 走 gd->bd->bi_dram[] / gd->ram_size，SPL 的 DDR 初始化已经填好了。
  */
 #define RK3588_PMU1GRF_BASE	0xfd58a000UL
 #define RK3588_OS_REG2_OFF	0x208	/* os_reg[2] */
@@ -459,12 +580,14 @@ unsigned long rkweb_ram_mb(void)
 	if (env && *env)
 		return simple_strtoul(env, NULL, 10);
 
+#if CONFIG_IS_ENABLED(ROCKCHIP_RK3588)
 	sz = rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF) +
 	     rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF);
 
 	debug("rkweb: dram reg2=%08x reg4=%08x size=%zu\n",
 	      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF)),
 	      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF)), sz);
+#endif
 
 	if (!sz) {
 		for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)
@@ -479,12 +602,12 @@ unsigned long rkweb_ram_mb(void)
 int rkweb_targets_json(char *buf, int len)
 {
 	struct rkweb *w = &g_rkweb;
-	int i, j, pos = 0;
+	int i, j, pos = 0, first = 1;
 
 	pos = jcat(buf, len, pos,
 		   "{\"version\":\"%s\",\"ip\":\"%s\",\"allow_full\":%d,"
 		   "\"running\":%d,\"model\":\"%s\",\"ram_mb\":%lu,"
-		   "\"uboot\":\"%s\",\"author\":\"CAI\",\"mac\":\"%s\","
+		   "\"uboot\":\"%s\",\"author\":\"CAI & NateF\",\"mac\":\"%s\","
 		   "\"targets\":[",
 		   RKWEB_VERSION, w->ip, w->allow_full, w->running,
 		   rkweb_board_name(), rkweb_ram_mb(),
@@ -494,16 +617,27 @@ int rkweb_targets_json(char *buf, int len)
 	for (i = 0; i < w->ntgt; i++) {
 		const struct rkweb_target *t = &w->tgt[i];
 
-		if (i)
+		/* 隐藏项（SPI NOR）不列给页面，但内部仍可用作升级 U-Boot 的目标 */
+		if (t->hidden)
+			continue;
+		if (!first)
 			pos = jcat(buf, len, pos, ",");
+		first = 0;
 		pos = jcat(buf, len, pos,
 			   "{\"id\":\"%s\",\"label\":\"%s\",\"bytes\":%llu,"
 			   "\"self\":%d,\"pdev\":\"%s\",\"skip\":[",
 			   t->id, t->label, t->bytes, w->self == i, t->pname);
-		for (j = 0; j < w->nregions; j++) {
-			pos = jcat(buf, len, pos, "%s[%llu,%llu]",
-				   j ? "," : "",
-				   w->region[j].off, w->region[j].len);
+		/*
+		 * 保护区说的是“引导器所在地”那块盘。别的盘上没有引导器，
+		 * 把它们一起报给页面，前端就会以为写 U 盘也会覆盖当前 U-Boot
+		 * （之前整盘写 U 盘会弹“会覆盖 U-Boot”的确认框，日志也乱报）。
+		 */
+		if (w->self == i) {
+			for (j = 0; j < w->nregions; j++) {
+				pos = jcat(buf, len, pos, "%s[%llu,%llu]",
+					   j ? "," : "",
+					   w->region[j].off, w->region[j].len);
+			}
 		}
 		pos = jcat(buf, len, pos, "]}");
 	}

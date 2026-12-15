@@ -26,6 +26,12 @@
 #define EMMC_HPROT_SECURE_CTRL		0x03
 #define SDMMC0_HPROT_SECURE_CTRL	0x01
 
+/* G68 诊断：SPL 把 SGRF 快照写到这里，U-Boot 侧按这个约定取 */
+#define G68_SGRF_DUMP			0x1f000000
+#define G68_SGRF_MAGIC			0x52474653	/* 'SFGR' */
+#define G68_SGRF_BASE			0x10
+#define G68_SGRF_N			24		/* 0x10 ~ 0x6c */
+
 #define PMU_BASE_ADDR		0xfdd90000
 #define PMU_NOC_AUTO_CON0	(0x70)
 #define PMU_NOC_AUTO_CON1	(0x74)
@@ -128,6 +134,31 @@ int arch_cpu_init(void)
 	/* Set the emmc sdmmc0 to secure */
 	rk_clrreg(SGRF_BASE + SGRF_SOC_CON4, (EMMC_HPROT_SECURE_CTRL << 11
 		| SDMMC0_HPROT_SECURE_CTRL << 4));
+
+	/*
+	 * G68 诊断：SPL 在安全态才读得到 SGRF。把 0x10~0x6c 整片读出来
+	 * 存进 DRAM 给 U-Boot 打印；再把 CON4/CON5 里置位的安全属性位
+	 * 清掉（清 = 该主口改非安全），前后各留一份对照，差值即改动。
+	 */
+	{
+		u32 *dg = (u32 *)(ulong)G68_SGRF_DUMP;
+		int i;
+
+		dg[0] = G68_SGRF_MAGIC;
+		for (i = 0; i < G68_SGRF_N; i++)
+			dg[1 + i] = readl((void *)(ulong)(SGRF_BASE + G68_SGRF_BASE + 4 * i));
+
+		/*
+		 * 上一轮实测：整片清掉 CON4 后 GMAC 依旧 FBE，说明主口安全位
+		 * 不是根因。ATF 回到链上后这些位交给 ATF 管，这里不再盲改。
+		 * rk_clrreg(SGRF_BASE + SGRF_SOC_CON4, 0xffffffff);
+		 * rk_clrreg(SGRF_BASE + SGRF_SOC_CON4 + 4, 0xffffffff);
+		 */
+
+		for (i = 0; i < G68_SGRF_N; i++)
+			dg[1 + G68_SGRF_N + i] =
+				readl((void *)(ulong)(SGRF_BASE + G68_SGRF_BASE + 4 * i));
+	}
 	/* set the emmc driver strength to level 2 */
 	writel(0x3f3f0707, GRF_BASE + GRF_GPIO1B_DS_2);
 	writel(0x3f3f0707, GRF_BASE + GRF_GPIO1B_DS_3);

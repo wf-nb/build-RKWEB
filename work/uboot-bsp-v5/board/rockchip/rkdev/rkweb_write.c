@@ -8,7 +8,10 @@
  */
 
 #include <malloc.h>
+#include <part.h>
 #include <watchdog.h>
+#include <spi.h>
+#include <spi_flash.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -52,6 +55,11 @@ static int rkweb_job_fail(const char *msg, int err)
  * 保留区判定：本次作业带了显式 skip 列表就只认它；否则 preserve 打开时用
  * DT 里的保护区；preserve 关闭时一律不保护（真正的整盘覆盖）。
  */
+/* HTTP 层要区分“真断流”和“正卡在写盘里”，所以把作业状态暴露出去 */
+bool rkweb_job_active(void)
+{
+	return jb->active;
+}
 /*
  * 保护区只为了不把正在跑的这份 U-Boot（还有 env）冲掉。
  * 写的对象不是 self 设备时，那些位置在目标盘上根本不存在
@@ -180,6 +188,11 @@ static bool rkweb_any_unprotected(u64 base, u32 len)
 #define RKWEB_IO_CHUNK		(128 * 1024)	/* NVMe 用：PRP 池 64 条目 */
 #define RKWEB_IO_CHUNK_FAST	(1024 * 1024)	/* SATA/MMC/USB 用 */
 
+/* NOR 写窗口上限：见 rkweb_job_begin() 里对 12 秒 stall 判定的说明 */
+#define RKWB_NOR_WIN		(64 * 1024)
+/* NOR 擦除粒度，日志里 SF 报的就是 4 KiB */
+#define RKWB_NOR_ERASE		(4 * 1024)
+
 /* 回读缓冲：只有命中保留区/校验时才需要，按需分配，省一半 malloc */
 static u8 *rkweb_job_bak(void)
 {
@@ -213,13 +226,126 @@ static u32 rkweb_io_chunk_size(struct blk_desc *desc)
 	}
 }
 
+/*
+ * SPI NOR 直写后端。
+ *
+ * 本构建里 CONFIG_MTD_BLK 没开（.config: "# CONFIG_MTD_BLK is not set"），
+ * spi_flash_std_bind() 不会建 mtd_blk 那个块设备，所以 NOR 根本没有
+ * blk_desc，blk_dwrite 这条路对它不存在。升级 U-Boot 只能直接调
+ * spi_flash_erase_dm()/write_dm()。SFC 驱动走 bounce buffer 做 DMA，
+ * cache 一致性由 bounce_buffer_start() 处理，这里不用自己刷 cache。
+ */
+static struct udevice *rkweb_nor_dev;
+
+static int rkweb_nor_open(void)
+{
+	int ret;
+
+	if (rkweb_nor_dev)
+		return 0;
+
+	ret = spi_flash_probe_bus_cs(CONFIG_SF_DEFAULT_BUS,
+				     CONFIG_SF_DEFAULT_CS, &rkweb_nor_dev);
+	if (ret || !rkweb_nor_dev) {
+		rkweb_nor_dev = NULL;
+		printf("rkweb: SPI NOR probe 失败 (%d)\n", ret);
+		return ret ? ret : -ENODEV;
+	}
+	printf("rkweb: SPI NOR 就绪 (bus %d cs %d)\n",
+	       CONFIG_SF_DEFAULT_BUS, CONFIG_SF_DEFAULT_CS);
+
+	return 0;
+}
+
+/* 按擦除粒度整段擦掉再写；调用方保证区间已按粒度对齐 */
+static int rkweb_nor_program(u64 off, u32 len, const u8 *buf)
+{
+	int ret;
+
+	ret = spi_flash_erase_dm(rkweb_nor_dev, (u32)off, len);
+	if (ret)
+		return ret;
+
+	return spi_flash_write_dm(rkweb_nor_dev, (u32)off, len, buf);
+}
+
+/* 擦除粒度以芯片自报为准，读不到再退回 4 KiB */
+static u32 rkweb_nor_erase_size(void)
+{
+	struct spi_flash *flash = dev_get_uclass_priv(rkweb_nor_dev);
+
+	if (flash && flash->mtd.erasesize)
+		return flash->mtd.erasesize;
+
+	return RKWB_NOR_ERASE;
+}
+
+static int rkweb_nor_chunk(u64 base, u32 len, u8 *win)
+{
+	u8 *expect = win;
+	int ret;
+
+	if (job_region_hit(base, len)) {
+		u8 *bak = rkweb_job_bak();
+
+		if (!bak)
+			return rkweb_job_fail("no bak buffer", -ENOMEM);
+		ret = spi_flash_read_dm(rkweb_nor_dev, (u32)base, len, bak);
+		if (ret) {
+			snprintf(jb->err, sizeof(jb->err),
+				 "nor read @0x%llx failed (%d)",
+				 (unsigned long long)base, ret);
+			return rkweb_job_fail(jb->err, ret);
+		}
+		rkweb_overlay(base, len, bak, win);
+		expect = bak;
+		ret = rkweb_nor_program(base, len, bak);
+	} else {
+		jb->written += len;
+		ret = rkweb_nor_program(base, len, win);
+	}
+	if (ret) {
+		snprintf(jb->err, sizeof(jb->err),
+			 "nor write @0x%llx len 0x%x failed (%d)",
+			 (unsigned long long)base, len, ret);
+		return rkweb_job_fail(jb->err, ret);
+	}
+
+	if (jb->verify) {
+		u8 *back = win;
+
+		if (expect == win) {
+			back = rkweb_job_bak();
+			if (!back)
+				return rkweb_job_fail("no bak buffer", -ENOMEM);
+		}
+		ret = spi_flash_read_dm(rkweb_nor_dev, (u32)base, len, back);
+		if (ret)
+			return rkweb_job_fail("nor verify read failed", ret);
+		if (memcmp(back, expect, len)) {
+			snprintf(jb->err, sizeof(jb->err),
+				 "nor verify mismatch @0x%llx",
+				 (unsigned long long)base);
+			return rkweb_job_fail(jb->err, -EIO);
+		}
+	}
+
+	return 0;
+}
+
 static int rkweb_write_chunk(u64 base, u32 len, u8 *win)
 {
 	struct blk_desc *desc = jb->desc;
-	lbaint_t start = base / desc->blksz;
-	lbaint_t count = len / desc->blksz;
+	lbaint_t start;
+	lbaint_t count;
 	u8 *expect = win;
 	ulong done;
+
+	if (jb->sf_mode)
+		return rkweb_nor_chunk(base, len, win);
+
+	start = base / desc->blksz;
+	count = len / desc->blksz;
 
 	if (job_region_hit(base, len)) {
 		u8 *bak = rkweb_job_bak();
@@ -290,7 +416,9 @@ static int rkweb_write_window(u64 base, u32 len)
 
 	/* 按设备类型对应的块大小切，每块走一次 read-modify-write 或直接写 */
 	while (off < len) {
-		u32 chunk = min(len - off, rkweb_io_chunk_size(jb->desc));
+		u32 step = jb->sf_mode ? RKWB_NOR_WIN :
+			   rkweb_io_chunk_size(jb->desc);
+		u32 chunk = min(len - off, step);
 		int ret;
 
 		{
@@ -322,6 +450,15 @@ int rkweb_job_keep_gpt(bool on)
 	}
 	if (!jb->desc)
 		return -ENODEV;
+	/*
+	 * 盘头 34 个扇区已经在 skip 列表里，作业根本写不到它，
+	 * 再读一份去回写等于多刷一次 NOR 的 0x0 段（那一段是 RKNS 头 +
+	 * DDR + SPL，多刷一次只是徒增风险）。
+	 */
+	if (job_region_hit(0, (u64)blk * 34)) {
+		printf("rkweb: 盘头已在保护区内，不需要 GPT 备份\n");
+		return 0;
+	}
 	if (!jb->gptbak)
 		jb->gptbak = malloc(34 * blk);
 	if (!jb->gptbak)
@@ -337,6 +474,54 @@ int rkweb_job_keep_gpt(bool on)
 	else
 		printf("rkweb: gpt backed up\n");
 	return 0;
+}
+
+/*
+ * 清掉盘尾残留的 GPT 备份表。
+ *
+ * iStoreOS / ImmortalWrt 的 Rockchip 整盘镜像是纯 MBR（LBA1 全是 0），但它只
+ * 覆盖盘头几百 MB。如果这块盘以前用过 GPT，盘尾那 33 个扇区的备份表还在，
+ * U-Boot 的 EFI 分区解析就会走 part_efi.c 的 "主表无效 + 备份有效" 分支，
+ * 拿备份表把 LBA1..33 重写一遍（日志里的 "Repair the Primary gpt table OK!"），
+ * 镜像自带的 MBR 分区表于是被一张旧 GPT 顶掉，分区号全错，boot.scr 再也
+ * 找不到。
+ *
+ * 所以整盘写到 offset 0 且写进去的确实是 MBR 镜像时，把盘尾备份表清零。
+ * 镜像本身带 GPT（LBA1 == "EFI PART"）时什么都不做。
+ */
+static void rkweb_kill_stale_gpt(void)
+{
+	struct blk_desc *desc = jb->desc;
+	u8 *buf, *zbuf;
+	ulong n;
+
+	if (!desc || !desc->lba || desc->blksz != 512)
+		return;
+	/* 只处理整盘写：写到中间某个偏移的作业不该动分区表相关的东西 */
+	if (jb->offset)
+		return;
+
+	buf = malloc(512);
+	if (!buf)
+		return;
+	if (blk_dread(desc, 0, 1, buf) != 1)
+		goto out;
+	/* 0x55AA 结尾才是 MBR；不是就说明镜像自带 GPT/裸格式，别碰 */
+	if (buf[510] != 0x55 || buf[511] != 0xaa)
+		goto out;
+	if (blk_dread(desc, 1, 1, buf) == 1 && !memcmp(buf, "EFI PART", 8)) {
+		/* 混合表（MBR + GPT），GPT 才是权威，保留 */
+		goto out;
+	}
+
+	zbuf = calloc(1, 512 * 33);
+	if (!zbuf)
+		goto out;
+	n = blk_dwrite(desc, (lbaint_t)(desc->lba - 33), 33, zbuf);
+	printf("rkweb: 盘尾旧 GPT 备份已清零 (%lu/33)\n", n);
+	free(zbuf);
+out:
+	free(buf);
 }
 
 /*
@@ -500,6 +685,17 @@ int rkweb_job_begin(int tgt, u64 offset, u64 size, bool preserve,
 	if (win < desc->blksz * 8)
 		win = desc->blksz * 8;
 
+	/*
+	 * SPI NOR 只有 4 KiB 擦除粒度：擦 4 MiB 要 1024 次，几十秒。
+	 * rkweb 是单线程，这段全在 HTTP 收包回调里同步跑完，期间 lwIP
+	 * 一个包都不处理；上层 12 秒收不到数据就判 upload stalled 并
+	 * RST 连接，网页那边显示“连接中断：板卡可能仍在写入”。
+	 * 升级 uboot 正好是 4 MiB，一下就把整个窗口写满了，必踩。
+	 * 把 NOR 的窗口压到 256 KiB，每片几秒就回一次轮询。
+	 */
+	if (desc->uclass_id == UCLASS_MTD && win > RKWB_NOR_WIN)
+		win = RKWB_NOR_WIN;
+
 	/* 大窗口能把 eMMC 的多块写拉长，malloc 不到就逐步退让 */
 	for (;;) {
 		jb->win = malloc(win);
@@ -521,6 +717,8 @@ int rkweb_job_begin(int tgt, u64 offset, u64 size, bool preserve,
 	jb->verify = verify;
 	jb->tgt = tgt;
 	jb->desc = desc;
+	jb->sf_mode = false;
+	jb->blksz = desc->blksz;
 	jb->offset = offset;
 	jb->size = size;
 	jb->win_sz = win;
@@ -560,6 +758,84 @@ int rkweb_job_begin(int tgt, u64 offset, u64 size, bool preserve,
 
 	printf("rkweb: flash %s off 0x%llx size 0x%llx preserve %d verify %d\n",
 	       w->tgt[tgt].id, offset, size, preserve, verify);
+
+	return 0;
+}
+
+/*
+ * 没有块设备的设备也能刷：SPI NOR 直写。
+ *
+ * 这条路径只服务「网页升级 U-Boot」：偏移是板级 FIT_OFF(0x800000)，
+ * 大小是 4 MiB，写之前把 NOR 上的保护区（IDB/SPL/env）列进 skip 表，
+ * 由调用方用 rkweb_job_skip() 逐段传进来，这里不再猜。
+ */
+int rkweb_job_begin_sf(u64 offset, u64 size, bool preserve, bool verify)
+{
+	u32 erase, win = RKWB_NOR_WIN;
+	int ret;
+
+	rkweb_job_drop();
+
+	ret = rkweb_nor_open();
+	if (ret)
+		return ret;
+	if (!size)
+		return -EINVAL;
+
+	erase = rkweb_nor_erase_size();
+	/* 擦除只能按粒度来，偏移和长度都得对齐 */
+	if ((offset | size) & (erase - 1))
+		return -EINVAL;
+
+	win = win / erase * erase;
+	if (win < erase)
+		win = erase;
+
+	for (;;) {
+		jb->win = malloc(win);
+		if (jb->win)
+			break;
+		if (win <= erase)
+			return -ENOMEM;
+		printf("rkweb: malloc %u KiB failed, retry %u KiB\n",
+		       win >> 10, (win / 2) >> 10);
+		win = win / 2 / erase * erase;
+		if (win < erase)
+			win = erase;
+	}
+
+	jb->bak = NULL;
+	jb->active = true;
+	jb->preserve = preserve;
+	jb->verify = verify;
+	jb->tgt = -1;
+	jb->desc = NULL;
+	jb->sf_mode = true;
+	jb->blksz = erase;
+	jb->offset = offset;
+	jb->size = size;
+	jb->win_sz = win;
+	jb->win_len = 0;
+	jb->got = 0;
+	jb->written = 0;
+	jb->skipped = 0;
+	jb->feeds = 0;
+	jb->io_ms = 0;
+	jb->failed = false;
+	jb->abort = false;
+	jb->has_sha = false;
+	jb->do_sha = false;
+	jb->keepgpt = false;
+	jb->gptbak = NULL;
+	jb->nseg = 0;
+	jb->cur_seg = 0;
+	jb->win_dev = 0;
+	jb->nskip = 0;
+	jb->err[0] = '\0';
+	jb->start_ms = get_timer(0);
+
+	printf("rkweb: nor 直写 off 0x%llx size 0x%llx window %u KiB erase %u KiB\n",
+	       offset, size, win >> 10, erase >> 10);
 
 	return 0;
 }
@@ -684,7 +960,13 @@ static int linear_push(const u8 *buf, u32 len)
 
 int rkweb_job_push(const u8 *buf, u32 len)
 {
-	u32 last_16mib = jb->got >> 24;
+	/*
+	 * 进度按 1 MiB 打，16 MiB 以上的整包再退到 16 MiB 一打；
+	 * 以前固定 16 MiB，升级 4 MiB 的 uboot 时整段没有任何日志，
+	 * 断连了也看不出写到哪。
+	 */
+	u32 shift = (jb->size && jb->size <= (16 * 1024 * 1024)) ? 20 : 24;
+	u32 last_tick = jb->got >> shift;
 	int ret;
 	if (!jb->active)
 		return -EINVAL;
@@ -706,10 +988,10 @@ int rkweb_job_push(const u8 *buf, u32 len)
 	if (ret)
 		return ret;
 
-	if ((jb->got >> 24) != last_16mib) {
+	if ((jb->got >> shift) != last_tick) {
 		ulong ms = get_timer(jb->start_ms);
 
-		last_16mib = jb->got >> 24;
+		last_tick = jb->got >> shift;
 		printf("rkweb: %llu / %llu MiB, %llu KiB/s, io %lu ms / %lu ms, %llu seg\n",
 		       jb->got >> 20, jb->size >> 20,
 		       ms ? (u64)jb->written * 1000 / ms : 0,
@@ -732,7 +1014,7 @@ int rkweb_job_end(void)
 			return ret;
 	} else if (jb->win_len) {
 		u32 len = jb->win_len;
-		u32 padded = rkweb_align_up(len, jb->desc->blksz);
+		u32 padded = rkweb_align_up(len, jb->blksz);
 		u32 pad = padded - len;
 
 		/* the padding beyond the image must not clobber its neighbour */
@@ -748,7 +1030,19 @@ int rkweb_job_end(void)
 			return ret;
 	}
 
-	if (jb->keepgpt && jb->gptbak) {
+	/*
+	 * 整盘写 MBR 镜像后，清掉盘尾那张会让 U-Boot 复活旧分区表的 GPT 备份。
+	 * 只有整盘写（偏移 0）才会换掉分区表；升级 uboot 是往 8 MiB 写一片
+	 * FIT，不该去动分区类型缓存，更不该在 NOR 上多做一轮探测。
+	 */
+	if (!ret && !jb->sf_mode && jb->offset == 0) {
+		rkweb_kill_stale_gpt();
+		/* 分区表变了，让后面的 part 查询按新表重新探测 */
+		jb->desc->part_type = PART_TYPE_UNKNOWN;
+		part_init(jb->desc);
+	}
+
+	if (!jb->sf_mode && jb->keepgpt && jb->gptbak) {
 		ulong g = blk_dwrite(jb->desc, 0, 34, jb->gptbak);
 
 		if (g != 34) {
@@ -784,7 +1078,7 @@ void rkweb_job_drop(void)
 	 * 已经写出去的窗口可能把盘头覆盖了，这里必须把备份的分区表写回去，
 	 * 否则一次断连就能把 GPT 弄没。
 	 */
-	if (jb->active && jb->keepgpt && jb->gptbak && jb->written) {
+	if (jb->active && jb->desc && jb->keepgpt && jb->gptbak && jb->written) {
 		ulong g = blk_dwrite(jb->desc, 0, 34, jb->gptbak);
 
 		printf("rkweb: gpt restored after drop (%lu/34)\n", g);

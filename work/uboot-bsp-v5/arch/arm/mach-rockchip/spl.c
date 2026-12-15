@@ -111,6 +111,15 @@ u32 spl_boot_device(void)
 	if (CONFIG_IS_ENABLED(ROCKCHIP_BACK_TO_BROM))
 		return BOOT_DEVICE_BOOTROM;
 
+	/*
+	 * SPI NOR 启动。本 BSP 的 spl_boot_device() 是硬编码 BOOT_DEVICE_MMC1 的，
+	 * 而 RK3568 的 BootROM 也从 SFC 启动（idblock 在 NOR 偏移 0）。开了
+	 * SPL_SPI_LOAD 的板子（只有 SPI NOR、没有 eMMC/SD 的板就是这种）必须走
+	 * spl_spi_load_image()，否则 SPL 会跑去摸不存在的 MMC 然后死在下一步。
+	 */
+	if (CONFIG_IS_ENABLED(SPI_LOAD))
+		return BOOT_DEVICE_SPI;
+
 	return boot_device;
 }
 

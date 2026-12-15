@@ -1273,7 +1273,15 @@ int fit_set_timestamp(void *fit, int noffset, time_t timestamp)
 int calculate_hash(const void *data, int data_len, const char *name,
 			uint8_t *value, int *value_len)
 {
-#if !defined(USE_HOSTCC) && defined(CONFIG_DM_HASH)
+/*
+ * defined(CONFIG_DM_HASH) 在 SPL 里也成立（用的是同一份 autoconf.h），但 SPL
+ * 根本没有编 drivers/crypto/hash（那个 Makefile 只有 CONFIG_DM_HASH，没有
+ * SPL 版本，spl/drivers/Makefile 也就不会进去），链接 spl/u-boot-spl 时
+ * hash_algo_lookup_by_name / hash_digest_wd / hash_algo_digest_size 全是
+ * undefined reference。改成 CONFIG_IS_ENABLED(DM_HASH)：SPL 走下面
+ * lib/hash 的老路（CONFIG_SPL_HASH=y 已经在编），U-Boot 本体照旧用 DM。
+ */
+#if !defined(USE_HOSTCC) && CONFIG_IS_ENABLED(DM_HASH)
 	int rc;
 	enum HASH_ALGO hash_algo;
 	struct udevice *dev;

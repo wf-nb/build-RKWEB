@@ -11,7 +11,12 @@
 #include <dm/device_compat.h>
 #include <regmap.h>
 #include <syscon.h>
-#include <asm/arch/clock.h>
+/*
+ * 原来这里还有一行 #include <asm/arch/clock.h>，那是 RK3588 分支的残留：
+ * 本文件没有调用任何 clock API，而 RK3568 的 asm/arch 下没有 clock.h，
+ * 留着会让 RK3568 直接编译失败（fatal error: asm/arch/clock.h: No such
+ * file or directory）。去掉即可，功能不受影响。
+ */
 #include <fdtdec.h>
 #include <linux/compat.h>
 #include <linux/err.h>

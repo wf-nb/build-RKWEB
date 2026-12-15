@@ -673,10 +673,24 @@ static int rk_pcie_link_up(struct rk_pcie *priv, u32 cap_speed, u32 cap_lanes)
 
 	for (retries = 0; retries < 50; retries++) {
 		if (is_link_up(priv)) {
-			debug("PCIe link up, LTSSM is 0x%x\n",
-			      rk_pcie_readl_apb(priv, PCIE_CLIENT_LTSSM_STATUS));
-			/* Link maybe in Gen switch recovery but we need to wait more 1s */
-			msleep(1000);
+			/* 排障用：哪条链路真的训起来了，一眼能看出来 */
+			printf("%s: link up, LTSSM 0x%x\n", priv->dev->name,
+			       rk_pcie_readl_apb(priv, PCIE_CLIENT_LTSSM_STATUS));
+			/*
+			 * Link maybe in Gen switch recovery. Gen3 要等满 1s；Gen1/Gen2
+			 * 上 200ms 就够 —— 这块板有两条只训到 Gen2 的控制器，各睡 1s
+			 * 纯属白等（没插盘时启动慢的一大半在这里）。万一速度还在往上跳，
+			 * 再补一次。
+			 */
+			if (rk_pcie_get_link_speed(priv) >= 3) {
+				msleep(1000);
+			} else {
+				u32 spd = rk_pcie_get_link_speed(priv);
+
+				msleep(200);
+				if (rk_pcie_get_link_speed(priv) != spd)
+					msleep(800);
+			}
 			return 0;
 		}
 
@@ -746,10 +760,22 @@ static int rockchip_pcie_init_port(struct udevice *dev)
 		goto err_deassert_bulk;
 	}
 
-	ret = generic_phy_calibrate(&priv->phy);
-	if (ret) {
-		dev_err(dev, "failed to calibrate phy (ret=%d)\n", ret);
-		goto err_phy_calibrate;
+	/*
+	 * pcie3phy 的 calibrate 只认 RK3588 的寄存器布局（phy_grf 0x904/0xa04，
+	 * 见 drivers/phy/rockchip/phy-rockchip-snps-pcie3.c）。
+	 * RK3568 的 pcie30_phy_grf 里没有这两处，读回来恒为 0，
+	 * 于是 pcie3x1/pcie3x2 都在 LTSSM 使能之前被判死：
+	 *   rockchip_p3phy_calibrate: lock failed p0=0x0 p1=0x0
+	 *   pcie@fe270000: failed to calibrate phy (ret=-110)
+	 * 而 RK3568 的 PHY 在 phy_init 里已经等过 SRAM_INIT_DONE 并灌完固件，
+	 * 不需要这一步，所以只对 RK3588 调 calibrate。
+	 */
+	if (device_is_compatible(dev, "rockchip,rk3588-pcie")) {
+		ret = generic_phy_calibrate(&priv->phy);
+		if (ret) {
+			dev_err(dev, "failed to calibrate phy (ret=%d)\n", ret);
+			goto err_phy_calibrate;
+		}
 	}
 
 	/* LTSSM EN ctrl mode */
@@ -868,6 +894,34 @@ static int rockchip_pcie_parse_dt(struct udevice *dev)
 
 	return 0;
 }
+/*
+ * 训不起来的控制器记一笔：device_probe() 失败后设备不会被标记成 active，
+ * 下一次 pci enum / nvme scan 还会再进来，重训一遍 500ms。这块板
+ * fe280000 没插盘时会被 probe 七八次，光重训就三四秒。
+ */
+static struct udevice *rk_pcie_dead[8];
+
+static bool rk_pcie_is_dead(struct udevice *dev)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rk_pcie_dead); i++)
+		if (rk_pcie_dead[i] == dev)
+			return true;
+	return false;
+}
+
+static void rk_pcie_mark_dead(struct udevice *dev)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rk_pcie_dead); i++)
+		if (!rk_pcie_dead[i]) {
+			rk_pcie_dead[i] = dev;
+			return;
+		}
+}
+
 
 static int rockchip_pcie_probe(struct udevice *dev)
 {
@@ -875,6 +929,11 @@ static int rockchip_pcie_probe(struct udevice *dev)
 	struct udevice *ctlr = pci_get_controller(dev);
 	struct pci_controller *hose = dev_get_uclass_priv(ctlr);
 	int ret;
+
+	if (rk_pcie_is_dead(dev)) {
+		debug("%s: 上次没训起来，跳过重复探测\n", dev->name);
+		return -ENODEV;
+	}
 
 	priv->first_busno = dev->seq_;
 	priv->dev = dev;
@@ -884,8 +943,12 @@ static int rockchip_pcie_probe(struct udevice *dev)
 		return ret;
 
 	ret = rockchip_pcie_init_port(dev);
-	if (ret)
+	if (ret) {
+		/* 链接没训起来（-EINVAL）说明这条控制器上没设备，记下来别再来 */
+		if (ret == -EINVAL)
+			rk_pcie_mark_dead(dev);
 		goto free_rst;
+	}
 
 	dev_info(dev, "PCIE-%d: Link up (Gen%d-x%d, Bus%d)\n",
 		 dev->seq_, rk_pcie_get_link_speed(priv),

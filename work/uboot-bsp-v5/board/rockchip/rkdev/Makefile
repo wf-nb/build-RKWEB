@@ -11,3 +11,4 @@ obj-y += rkweb_target.o
 obj-y += rkweb_write.o
 obj-y += rkandroid.o
 obj-y += rkweb_fb.o
+obj-y += initrd.o

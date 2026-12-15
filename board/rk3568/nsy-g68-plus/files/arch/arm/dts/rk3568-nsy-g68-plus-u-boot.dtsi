@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * NSY-G68-Plus 的 U-Boot 胶水层。
+ *
+ * 这里只做一件事：把 rk356x 的 U-Boot 专有节点拉进来 —— bootph 标记、
+ * mmc/spi 别名、SPL 启动顺序、emmc / uart2 的 bootph-pre-ram 等。
+ *
+ * 板级外设在 dts/upstream/src/arm64/rockchip/rk3568-nsy-g68-plus.dts（跟内核
+ * 那份同源），U-Boot 自己的增补（rkdev-web 节点、交换机复位脚、pcie 拆分、
+ * 关掉 VOP）在 rk3568-nsy-g68-plus-over.dtsi，由 CONFIG_DEVICE_TREE_INCLUDES
+ * 追加在这份 dts 之后。
+ */
+
+#include "rk3568-u-boot.dtsi"

@@ -26,6 +26,10 @@
 #include <dwc3-uboot.h>
 #include <rockusb.h>
 #include <asm/io.h>
+#include <mapmem.h>
+#include <image.h>
+#include <u-boot/crc.h>
+#include <asm/byteorder.h>
 #include <linux/usb/phy.h>
 #include <linux/usb/phy-rockchip-usbdp.h>
 #include <linux/input.h>
@@ -205,6 +209,7 @@ int rkdev_loader_grab(void)
 #define RKDEV_KEY_NONE		0
 #define RKDEV_KEY_WEB		1
 #define RKDEV_KEY_RECOVERY	2
+#define RKDEV_KEY_SHELL		3	/* Ctrl+C：不刷机，直接进命令行 */
 
 /* 设置项：电源键长按进网页刷机，默认打开，rkweb_pwrkey=0 关掉 */
 static bool rkdev_pwrkey_on(void)
@@ -245,21 +250,52 @@ static int rkdev_pwrkey_state(void)
 	return dm_gpio_get_value(&desc) > 0 ? 1 : 0;
 }
 
+/*
+ * 直接进 MaskROM：往 PMU 写 BROM 标志再复位，BootROM 起来就是 MaskROM，
+ * 不用再拆机短接 NOR 触点。按住键通电 -> 键还按着 -> 进。
+ */
+static void rkdev_goto_maskrom(void)
+{
+	mdelay(400);
+	if (!button_is_on(KEY_POWER)) {
+		printf("rkweb: key released early, stay in web flasher\n");
+		return;
+	}
+	printf("rkweb: -> MaskROM (write BROM flag + reset)\n");
+	writel(0xEF08A53C, (void *)CONFIG_ROCKCHIP_BOOT_MODE_REG);
+	mdelay(100);
+	do_reset(NULL, 0, 0, NULL);
+}
+
 /* loader 键按下：按 rkweb_key_mode 决定去 web / rockusb / maskrom */
 static int rkdev_loader_key(void)
 {
 	const char *km = env_get("rkweb_key_mode");
 
-	printf("rkweb: loader key pressed (mode=%s)\n", km ? km : "web");
-	if (km && !strcmp(km, "rom")) {
-		printf("rkweb: -> bootrom (maskrom) download\n");
-		run_command("rbrom", 0);
+	printf("rkweb: loader key pressed (mode=%s)\n", km && *km ? km : "web");
+
+	/*
+	 * 这块板子只有一个可用键（dts 里 volume-up 被改成 KEY_POWER），
+	 * 按住它的场景绝大多数是“我要刷机”，不是“我要 MaskROM”。
+	 * 所以缺省走网页刷机；MaskROM 必须显式选（env rkweb_key_mode=rom，
+	 * 设置页「按键模式」里也能改），免得随手一按就把板子踢进 ROM 下载态、
+	 * 还得重新上电才能回来。
+	 */
+	if (!km || !*km || !strcmp(km, "web")) {
+		printf("rkweb: -> web flasher\n");
+		return RKDEV_KEY_WEB;
+	}
+	if (!strcmp(km, "rom")) {
+		rkdev_goto_maskrom();
+		return RKDEV_KEY_WEB;
 	}
 #ifdef CONFIG_CMD_ROCKUSB
-	if (km && !strcmp(km, "loader")) {
+	if (!strcmp(km, "loader")) {
 		printf("rkweb: -> rockusb loader mode\n");
 		run_command("rockusb 0 mmc 0", 0);
 	}
+#else
+	printf("rkweb: rockusb 不在本构建里，回到网页刷机\n");
 #endif
 	return RKDEV_KEY_WEB;
 }
@@ -286,6 +322,8 @@ static int rkdev_poll_key(void)
 #ifdef CONFIG_BUTTON
 	/* adc-keys 节点在 telpo dts 里，把 button 设备先 probe 出来 */
 	uclass_probe_all(UCLASS_BUTTON);
+	printf("rkweb: key state power=%d f12=%d\n",
+	       button_is_on(KEY_POWER), button_is_on(KEY_F12));
 #endif
 
 #ifdef CONFIG_USB_KEYBOARD
@@ -382,6 +420,16 @@ static int rkdev_poll_key(void)
 			continue;
 		}
 		c = getchar();
+		/*
+		 * Ctrl+C：不刷机，直接交还控制权，掉到 U-Boot 命令行。
+		 * 本构建 bootdelay=0，autoboot 的 "CTRL+C" 窗口根本不存在，
+		 * 所以这是唯一能拿到提示符的入口。
+		 */
+		if (c == 0x03) {
+			printf("rkweb: Ctrl+C -> U-Boot 命令行\n");
+			return RKDEV_KEY_SHELL;
+		}
+		printf("rkweb: 收到按键 0x%02x -> 网页刷机\n", (unsigned char)c);
 		return RKDEV_KEY_WEB;
 	}
 
@@ -444,6 +492,308 @@ static const struct rkdev_cls *rkdev_cls_find(const char *tok)
 	return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* 厂商镜像的 boot.scr 兜底启动                                          */
+/* ------------------------------------------------------------------ */
+/*
+ * iStoreOS / ImmortalWrt 的 Rockchip 整盘镜像长这样：
+ *   LBA64  RKNS loader，8MiB 厂商自己的 u-boot FIT，
+ *   p1（ext4，卷名 kernel）= boot.scr + kernel.img + rockchip.dtb，
+ *   p2 squashfs rootfs，p3 留给 overlay。
+ * 它的 boot.scr 内容是"part uuid <dev>:2 → 组 bootargs → load kernel.img
+ * 和 rockchip.dtb → booti"，但脚本里把设备写死成 mmc ${devnum}。
+ *
+ * bootstd 只认 extlinux / EFI，扫不出 bootflow（日志里就是
+ * "No bootflows found"）。这里补一条兜底：逐分区找 boot.scr，装到内存后
+ * 把脚本里的 "mmc " 就地改成当前设备类型（3 字母，等长替换），再 source。
+ */
+#define RKDEV_SCRIPT_ADDR	0x0a000000UL
+#define RKDEV_KERNEL_ADDR	0x02080000UL
+#define RKDEV_FDT_ADDR		0x0a100000UL
+#define RKDEV_RAMDISK_ADDR	0x0b000000UL
+#define RKDEV_SCRIPT_MAX	0x40000
+
+static const char *rkdev_devtype(struct blk_desc *desc)
+{
+	switch (desc->uclass_id) {
+	case UCLASS_USB:
+		return "usb";
+	case UCLASS_MMC:
+		return "mmc";
+	case UCLASS_SCSI:
+		return "scsi";
+	case UCLASS_NVME:
+		return "nvme";
+	case UCLASS_AHCI:
+		return "sata";
+	default:
+		return NULL;
+	}
+}
+
+/*
+ * 把 boot.scr 里的 "mmc " 换成当前设备类型（usb / nvme）。
+ *
+ * 不能直接用 strstr：脚本是 legacy image，头 64 字节里 ih_size 那半截就是
+ * 0x00，紧随其后还有 8 字节长度前缀。从 buf 起扫，第一个 0 就把字符串截断，
+ * 一处都改不到 —— 之前日志里脚本照样按 "mmc 0x0" 跑、报
+ * "Bad device specification mmc 0x0" 就是这个原因。
+ * 改成按字节比，忽略 0，长度用 filesize 卡住，头 64 字节不碰。
+ *
+ * "usb " 和 "mmc " 一样长，可以原地换；"nvme " 多一个字节，必须整体后移，
+ * 再把 ih_size、正文前那 4 字节长度前缀、ih_dcrc / ih_hcrc 一起改对。
+ * source 走 image_locate_script()，它会先比 len 和 remaining、再校验 dcrc，
+ * 任何一项对不上就直接拒绝执行（"Bad data crc" / -EINVAL）。
+ * 脚本 load 到 scriptaddr 0x0a000000，后面 1 MiB 才是 fdt，位置够用。
+ */
+static void rkdev_script_patch(const char *devtype, u32 len)
+{
+	struct legacy_img_hdr *hdr;
+	u8 *buf;
+	u32 i, n = 0, dsz, add;
+	u64 blen;
+	size_t dl = strlen(devtype);
+
+	if (len <= sizeof(struct legacy_img_hdr) + 2 * sizeof(u32) || dl < 3)
+		return;
+
+	add = dl - 3;
+	buf = map_sysmem(RKDEV_SCRIPT_ADDR, RKDEV_SCRIPT_MAX);
+
+	for (i = 72; i + 4 <= len; i++) {
+		if (memcmp(buf + i, "mmc ", 4))
+			continue;
+		if (len + add >= RKDEV_SCRIPT_MAX)
+			break;
+		memmove(buf + i + 4 + add, buf + i + 4, len - i - 4);
+		memcpy(buf + i, devtype, dl);
+		buf[i + dl] = ' ';
+		len += add;
+		i += dl;
+		n++;
+	}
+
+	/*
+	 * 正文一改，legacy 头的 ih_dcrc 就对不上了，source 会直接
+	 * 报 "Bad data crc" 拒绝执行（boot/image-board.c:image_locate_script）。
+	 * 这里按 image_check_dcrc / image_check_hcrc 的算法把两个 CRC 重算：
+	 * dcrc 覆盖头后面 ih_size 字节，hcrc 覆盖 64 字节头本身（hcrc 字段按 0 算）。
+	 */
+	if (n) {
+		hdr = (struct legacy_img_hdr *)buf;
+		dsz = be32_to_cpu(hdr->ih_size);
+		if (dsz && dsz + add * n <= RKDEV_SCRIPT_MAX - sizeof(*hdr)) {
+			hdr->ih_size = cpu_to_be32(dsz + add * n);
+
+			/* IH_TYPE_SCRIPT 正文前是 be32 长度，source 拿它卡脚本长度 */
+			blen = ((u64)buf[sizeof(*hdr)] << 24) |
+			       ((u64)buf[sizeof(*hdr) + 1] << 16) |
+			       ((u64)buf[sizeof(*hdr) + 2] << 8) |
+			       (u64)buf[sizeof(*hdr) + 3];
+			blen += (u64)add * n;
+			buf[sizeof(*hdr)] = blen >> 24;
+			buf[sizeof(*hdr) + 1] = blen >> 16;
+			buf[sizeof(*hdr) + 2] = blen >> 8;
+			buf[sizeof(*hdr) + 3] = blen;
+
+			hdr->ih_dcrc = cpu_to_be32(crc32(0, buf + sizeof(*hdr),
+							 dsz + add * n));
+			hdr->ih_hcrc = 0;
+			hdr->ih_hcrc = cpu_to_be32(crc32(0, (u8 *)hdr,
+							 sizeof(*hdr)));
+		}
+	}
+	unmap_sysmem(buf);
+
+	printf("rkweb: boot.scr 替换 mmc -> %s，共 %u 处，长度与 CRC 已重算\n",
+	       devtype, n);
+}
+
+/* 内置 initramfs：board/rockchip/rkdev/initrd.S 里 .incbin 的 uImage */
+extern const u8 rkweb_initrd_start[], rkweb_initrd_end[];
+
+/*
+ * 脚本正文里的字面量替换（可不等长），并把 legacy 头的 ih_size、正文前的
+ * be32 长度、ih_dcrc、ih_hcrc 一起重算 —— 与 rkdev_script_patch() 同一套
+ * 算法（source 走 boot/image-board.c:image_locate_script，四样缺一即拒跑）。
+ * 只替换找到的第一处。
+ */
+static int rkdev_script_replace(u32 len, const char *needle, const char *repl)
+{
+	struct legacy_img_hdr *hdr;
+	u8 *buf, *hit = NULL;
+	u32 i, dsz, nl = strlen(needle), rl = strlen(repl);
+	int add = (int)rl - (int)nl;
+	u64 blen;
+
+	if (!nl || !add)
+		return -EINVAL;
+
+	buf = map_sysmem(RKDEV_SCRIPT_ADDR, RKDEV_SCRIPT_MAX);
+
+	for (i = 72; i + nl <= len; i++) {
+		if (!memcmp(buf + i, needle, nl)) {
+			hit = buf + i;
+			break;
+		}
+	}
+	if (!hit) {
+		unmap_sysmem(buf);
+		return -ENOENT;
+	}
+	if (add > 0 && len + add >= RKDEV_SCRIPT_MAX) {
+		unmap_sysmem(buf);
+		return -ENOSPC;
+	}
+
+	memmove(hit + rl, hit + nl, len - (u32)(hit - buf) - nl);
+	memcpy(hit, repl, rl);
+
+	hdr = (struct legacy_img_hdr *)buf;
+	dsz = be32_to_cpu(hdr->ih_size);
+	if (dsz && (int)dsz + add > 0 &&
+	    dsz + add <= RKDEV_SCRIPT_MAX - sizeof(*hdr)) {
+		hdr->ih_size = cpu_to_be32(dsz + add);
+
+		blen = ((u64)buf[sizeof(*hdr)] << 24) |
+		       ((u64)buf[sizeof(*hdr) + 1] << 16) |
+		       ((u64)buf[sizeof(*hdr) + 2] << 8) |
+		       (u64)buf[sizeof(*hdr) + 3];
+		blen += add;
+		buf[sizeof(*hdr)] = blen >> 24;
+		buf[sizeof(*hdr) + 1] = blen >> 16;
+		buf[sizeof(*hdr) + 2] = blen >> 8;
+		buf[sizeof(*hdr) + 3] = blen;
+
+		hdr->ih_dcrc = cpu_to_be32(crc32(0, buf + sizeof(*hdr),
+						 dsz + add));
+		hdr->ih_hcrc = 0;
+		hdr->ih_hcrc = cpu_to_be32(crc32(0, (u8 *)hdr, sizeof(*hdr)));
+	}
+	unmap_sysmem(buf);
+
+	return 0;
+}
+
+/*
+ * fnOS 这类镜像把 rockchip,rk3568-pcie3-phy 编成了模块（CONFIG_PHY_ROCKCHIP_
+ * SNPS_PCIE3=m），而 rootfs 就在 NVMe 上：没有这个模块，pcie3x1/pcie3x2 永远
+ * deferred probe（"missing PHY"），NVMe 不出现，rootwait 无限等，串口上表现
+ * 就是 Starting kernel 之后彻底静默。
+ *
+ * 破解办法是在内核挂 root 之前把模块顶进去，所以 U-Boot 自带一份 initramfs
+ * （静态 /init + phy-rockchip-snps-pcie3.ko，包成 ramdisk uImage —— booti 的
+ * initrd 要带 legacy 头才拿得到长度，裸 cpio.gz 需要 addr:size）。
+ *
+ * 盘上放 initrd.uimg 时优先用盘上的：fnOS 升内核后模块 vermagic 会变，
+ * 那时只需替换 p1 上这个文件，不必重刷 U-Boot。
+ */
+static void rkdev_initrd_stage(struct blk_desc *desc, const char *devtype,
+			       int part, u32 script_len)
+{
+	size_t sz = (size_t)(rkweb_initrd_end - rkweb_initrd_start);
+	char cmd[96];
+	char repl[40];
+	void *dst;
+
+	dst = map_sysmem(RKDEV_RAMDISK_ADDR, sz);
+	memcpy(dst, rkweb_initrd_start, sz);
+	unmap_sysmem(dst);
+
+	snprintf(cmd, sizeof(cmd), "load %s %d:%d 0x%lx initrd.uimg",
+		 devtype, desc->devnum, part, RKDEV_RAMDISK_ADDR);
+	if (!run_command(cmd, 0) && env_get_hex("filesize", 0) > 0)
+		printf("rkweb: initramfs 用盘上的 initrd.uimg（%lu B）\n",
+		       env_get_hex("filesize", 0));
+	else
+		printf("rkweb: initramfs 用内置的（%u B）-> 0x%lx\n",
+		       (u32)sz, RKDEV_RAMDISK_ADDR);
+
+	snprintf(repl, sizeof(repl), "initrd_load_addr=0x%lx",
+		 RKDEV_RAMDISK_ADDR);
+	if (!rkdev_script_replace(script_len, "initrd_load_addr=\"-\"", repl))
+		printf("rkweb: boot.scr 的 initrd 已指向 0x%lx\n",
+		       RKDEV_RAMDISK_ADDR);
+}
+
+static int rkdev_boot_script(struct blk_desc *desc, const char *id)
+{
+	const char *devtype = rkdev_devtype(desc);
+	struct disk_partition info;
+	char cmd[128];
+	u32 slen;
+	int part;
+
+	if (!devtype)
+		return -ENODEV;
+
+	/*
+	 * 刚写完盘的设备，blk 的 part_type 还是"上一次扫描时"的样子：
+	 * 开机时盘上还是旧 GPT 就被判成 PART_TYPE_EFI，之后把镜像（MBR）写进去
+	 * 再按 EFI 解析当然一个分区都没有。强制重探一次。
+	 */
+	part_init(desc);
+
+	/* 厂商脚本里用到的地址变量，板级 env 不一定定义 */
+	env_set_hex("kernel_addr_r", RKDEV_KERNEL_ADDR);
+	env_set_hex("fdt_addr_r", RKDEV_FDT_ADDR);
+	env_set_hex("ramdisk_addr_r", RKDEV_RAMDISK_ADDR);
+	env_set_hex("scriptaddr", RKDEV_SCRIPT_ADDR);
+	env_set("devtype", devtype);
+	env_set_hex("devnum", desc->devnum);
+	/* initramfs 由 rkdev_initrd_stage() 自己落盘，见那里的注释 */
+
+	for (part = 1; part <= 16; part++) {
+		static const char *const names[] = {
+			"boot.scr", "/boot/boot.scr",
+		};
+		int i;
+
+		if (part_get_info(desc, part, &info))
+			continue;
+
+		printf("rkweb: %s 分区 %d 起 LBA %llu，%llu 扇区\n", id, part,
+		       (unsigned long long)info.start,
+		       (unsigned long long)info.size);
+		env_set_hex("distro_bootpart", part);
+
+		for (i = 0; i < ARRAY_SIZE(names); i++) {
+			snprintf(cmd, sizeof(cmd), "load %s %d:%d 0x%lx %s",
+				 devtype, desc->devnum, part, RKDEV_SCRIPT_ADDR,
+				 names[i]);
+			if (!run_command(cmd, 0) && env_get_hex("filesize", 0))
+				break;
+		}
+		if (i == ARRAY_SIZE(names)) {
+			printf("rkweb: %s 分区 %d 没有 boot.scr\n", id, part);
+			continue;
+		}
+
+		printf("rkweb: %s 分区 %d 找到 boot.scr，按厂商脚本启动\n",
+		       id, part);
+
+		/*
+		 * 脚本里写死 mmc ${devnum}，非 mmc 设备把命令前缀换掉。
+		 * "nvme " 比 "mmc " 长一个字节，按字节挪位并重算长度/CRC。
+		 */
+		/* stage initrd 会覆盖 filesize，先把脚本正文长度存下来 */
+		slen = env_get_hex("filesize", RKDEV_SCRIPT_MAX);
+
+		if (strcmp(devtype, "mmc"))
+			rkdev_script_patch(devtype, slen);
+
+		rkdev_initrd_stage(desc, devtype, part, slen);
+
+		snprintf(cmd, sizeof(cmd), "source 0x%lx", RKDEV_SCRIPT_ADDR);
+		run_command(cmd, 0);
+
+		printf("rkweb: %s 分区的 boot.scr 已返回\n", id);
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
 /*
  * 从一个块设备启动：安卓盘走 rkandroid（含 BCB 与 TEE/AVB 处理），
  * 其它盘先让镜像自带的 boot.scr / extlinux 跑，eMMC 上再兜底内置加载器。
@@ -473,10 +823,24 @@ static void rkdev_boot_dev(struct blk_desc *desc, const char *id)
 		return;
 	}
 
+	/*
+	 * U 盘 / NVMe 上的 iStoreOS 整盘镜像只有 p1 里的 boot.scr，脚本正文写死
+	 * "mmc ${devnum}"。bootstd 的 script 方法会原样跑它、不做设备名替换
+	 * （日志里 "** Booting bootflow ... with script" 后面那串
+	 *  "Bad device specification mmc 0x0" 就是它），所以这种盘先走我们这条
+	 * 能打补丁的路，失败了再让 bootflow 去找 extlinux。
+	 */
+	if (desc->uclass_id != UCLASS_MMC && !rkdev_boot_script(desc, id))
+		printf("rkweb: %s 的厂商 boot.scr 执行完返回了\n", id);
+
 	printf("rkweb: scanning %s for Linux boot files\n", id);
 	snprintf(cmd, sizeof(cmd), "bootflow scan -bG %s", id);
 	run_command(cmd, 0);
 	printf("rkweb: %s bootflow returned\n", id);
+
+	/* eMMC 上先让 bootflow 试内置镜像，再兜底厂商 boot.scr */
+	if (desc->uclass_id == UCLASS_MMC && !rkdev_boot_script(desc, id))
+		puts("rkweb: 厂商 boot.scr 执行完返回了，继续兜底\n");
 
 	if (mmc0) {
 		puts("rkweb: bootflow 没起来，改用内置加载器\n");
@@ -542,6 +906,9 @@ static void rkdev_boot_flow(void)
 		}
 		rkdev_boot_class(c, strlen(tok) > strlen(c->name) ? tok : NULL);
 	}
+
+	/* 这一轮已经把 usb / nvme / scsi 点过一遍，网页侧不必再来一次 */
+	rkweb_note_scan();
 }
 
 /* 网页「直接启动」：只试指定的这一个目标，失败就退回刷机界面 */
@@ -606,6 +973,9 @@ static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
 		key = rkdev_poll_key();
 	}
 
+	if (key == RKDEV_KEY_SHELL)
+		return 0;	/* 回到 U-Boot 命令行 */
+
 	if (key == RKDEV_KEY_WEB) {
 		printf("rkweb: entering web flasher\n");
 		run_command("rkweb", 0);
@@ -634,8 +1004,58 @@ static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
 U_BOOT_CMD(rkdevboot, 1, 0, do_rkdevboot,
 	   "boot eMMC Android (rkandroid) or Linux, any key for web flasher",
 	   "\n"
-	   "    waits 3s: any key, or holding the power key 2s, enters 'rkweb'\n"
+	   "    waits 3s: any key, or holding the power key 2s, enters 'rkweb';\n"
+   "    Ctrl+C in that window drops to the U-Boot prompt\n"
 	   "    otherwise boots eMMC using Android partitions or Linux boot files\n");
+
+/* ------------------------------------------------------------------ */
+/* RK3568 USB 门控                                                      */
+/* ------------------------------------------------------------------ */
+/*
+ * 这棵树的 clk_rk3568.c 没有 .enable，clk_enable() 是空操作，dwc3/ehci 的
+ * 时钟门从来没被打开过：dwc3_core_init() 读 GSNPSID 得到 0，判成"不是
+ * DesignWare USB3 核"直接返回 -ENODEV，外层就打印 "Port not available."。
+ * 这里按 Linux 的 gate 编号直接把 PD_PIPE / PD_USB 下的门全放开。
+ */
+#define G68_CRU_BASE		0xfdd20000UL
+#define G68_CLKGATE(n)		(G68_CRU_BASE + 0x300 + 4 * (n))
+#define G68_USB3_BASE		0xfcc00000UL
+#define G68_DWC3_GSNPSID	0xc120
+
+static void g68_gate_open(u32 reg, u32 mask)
+{
+	u32 v = readl((void *)(ulong)reg);
+
+	/* Rockchip 门控寄存器高 16 位是写使能：写 1 才生效 */
+	writel((v & ~mask) | (mask << 16), (void *)(ulong)reg);
+}
+
+static void g68_usb_clk_force(void)
+{
+	u32 g10 = G68_CLKGATE(10), g16 = G68_CLKGATE(16);
+	/*
+	 * CON(10): bit0 aclk_pipe, bit1 pclk_pipe, bit8 aclk_usb3otg0,
+	 *          bit9 clk_usb3otg0_ref, bit10 clk_usb3otg0_suspend,
+	 *          bit12/13/14 = usb3otg1 的 aclk/ref/suspend
+	 */
+	u32 m10 = 0x00007703;
+	/*
+	 * CON(16): bit0 aclk_usb, bit1 hclk_usb, bit2 pclk_usb,
+	 *          bit12/13 hclk_usb2host0(_arb), bit14/15 hclk_usb2host1(_arb)
+	 */
+	u32 m16 = 0x0000f007;
+
+	printf("rkweb: usb clk cfg10=0x%08x cfg16=0x%08x snpsid=0x%08x\n",
+	       readl((void *)(ulong)g10), readl((void *)(ulong)g16),
+	       readl((void *)(ulong)(G68_USB3_BASE + G68_DWC3_GSNPSID)));
+
+	g68_gate_open(g10, m10);
+	g68_gate_open(g16, m16);
+
+	printf("rkweb: usb clk cfg10=0x%08x cfg16=0x%08x snpsid=0x%08x\n",
+	       readl((void *)(ulong)g10), readl((void *)(ulong)g16),
+	       readl((void *)(ulong)(G68_USB3_BASE + G68_DWC3_GSNPSID)));
+}
 
 /* ------------------------------------------------------------------ */
 /* USB VBUS (5V rails switched by GPIO1_A4 / GPIO1_A1)                */
@@ -684,6 +1104,7 @@ static const char *const rkweb_vbus_paths[] = {
 	"/vcc5v0-usb30",	/* DC-A588: USB3 OTG 口 */
 	"/vcc5v0-usb30-host",	/* DC-A588: USB3 host 口 */
 	"/vcc5v0-host",		/* Toybrick X10: 所有 USB host 口 */
+	"/vcc5v0-otg",		/* NSY-G68-Plus: USB3 OTG 口 5V（GPIO0_A5） */
 	"/vbus5v0-typec",	/* Toybrick X10: Type-C 口 */
 };
 
@@ -720,8 +1141,83 @@ static void rkweb_preboot_tune(void)
 	}
 }
 
+/*
+ * fnOS / Armbian 这类 Distro 的 boot.cmd 靠 $soc 选串口：
+ *     elif test $soc = 'rk3568'; then serial_addr=',0xfe660000'; serial_port='ttyS2'
+ *     if test "${console}" = "serial" ...; then setenv consoleargs "console=${serial_port},1500000 ..."
+ * $soc 为空或者不是恰好 "rk3568"（比如存成 rk3568b2）时，serial_port 就一直是空的，
+ * 拼出来是 "console=,1500000 console=tty1"：内核解析不出端口名，只剩 console=tty1，
+ * 串口一个字节都收不到。表现就是 "Starting kernel ..." 之后彻底静默，看着像卡内核。
+ *
+ * 不去猜 $soc 到底存了什么，直接把脚本要用的三个变量写好：
+ *   serial_port / serial_addr —— 脚本只在 test $soc 命中时才 setenv，命中不了就用我们这份
+ *   extraboardargs           —— 脚本把它追加在 bootargs 末尾，塞一个 earlycon，
+ *                               这样哪怕 console= 还是坏的，内核最早那几十行也能出来
+ */
+static void rkweb_env_distro(void)
+{
+	const char *soc = env_get("soc");
+
+	env_set("soc", "rk3568");
+	env_set("serial_addr", ",0xfe660000");
+	env_set("serial_port", "ttyS2");
+	/*
+	 * 厂家 boot.cmd 用 loglevel=${verbosity} 拼命令行，而 fnEnv.txt 里
+	 * verbosity=1 —— 门限压到 1，只有 panic 级才打得出来，
+	 * "Starting kernel ..." 之后看起来就是死机。extraboardargs 追加在
+	 * bootargs 最末尾，后出现的 loglevel 覆盖前面的，所以在这里硬顶。
+	 */
+	env_set("extraboardargs",
+		"earlycon=uart8250,mmio32,0xfe660000 ignore_loglevel loglevel=7");
+
+	printf("rkweb: distro env -> soc=rk3568 (原值 %s) serial=%s earlycon+loglevel=7 on\n",
+	       (soc && *soc) ? soc : "(空)", env_get("serial_port"));
+}
+
+
+/*
+ * RK3568 上三条 PCIe root port 在 6.x 内核里会被反复 runtime-suspend：
+ * combphy 的 runtime PM 引用计数对不上（phy-fe840000 / phy-fe8c0000 一直刷
+ * "Runtime PM usage count underflow"），每次 suspend 都把链路拆掉再重训，
+ * 于是 pcieport 不停 "Recovering Root Port due to Link Down"，
+ * 最后跑在 fe280000 上的 NVMe 掉控制器（CSTS=0xffffffff）→ 根分区读不到。
+ * 内核自己给的三条规避参数就在这里补进 cmdline。
+ * 想改/关：setenv rkweb_cmdline "xxx"（写 off 表示不追加）。
+ */
+#define RKWEB_CMDLINE_DEFAULT \
+	"pcie_aspm=off pcie_port_pm=off nvme_core.default_ps_max_latency_us=0"
+
+void rkweb_cmdline_extend(void)
+{
+	const char *extra = env_get("rkweb_cmdline");
+	const char *cur;
+	char buf[768];
+
+	if (!extra || !*extra)
+		extra = RKWEB_CMDLINE_DEFAULT;
+	if (!strcmp(extra, "off") || !strcmp(extra, "-"))
+		return;
+
+	cur = env_get("bootargs");
+	if (cur && strstr(cur, extra))
+		return;
+
+	if (snprintf(buf, sizeof(buf), "%s%s%s",
+		     (cur && *cur) ? cur : "",
+		     (cur && *cur) ? " " : "",
+		     extra) >= (int)sizeof(buf)) {
+		printf("rkweb: bootargs 过长，放弃追加 %s\n", extra);
+		return;
+	}
+
+	env_set("bootargs", buf);
+	printf("rkweb: bootargs += %s\n", extra);
+}
+
 int rk_board_late_init(void)
 {
+	rkweb_env_distro();
+	g68_usb_clk_force();
 	rkweb_usb_vbus_refresh();
 	rkweb_preboot_tune();
 	return 0;

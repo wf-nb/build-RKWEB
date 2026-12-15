@@ -347,6 +347,9 @@ static void bootargs_add_dtb_dtbo(void *fdt, bool verbose)
 	}
 }
 
+/* rkweb 板级 cmdline 追加，实现在 board/rockchip/rkdev/rkdev.c */
+void rkweb_cmdline_extend(void);
+
 const char *board_fdt_chosen_bootargs(void *fdt)
 {
 	int verbose = is_hotkey(HK_CMDLINE);
@@ -362,6 +365,8 @@ const char *board_fdt_chosen_bootargs(void *fdt)
 	bootargs_add_fwver(verbose);
 	/* WARNING: Must be the last one to handle all "androidboot.xxx" property */
 	bootargs_add_android(verbose);
+	/* rkweb: 追加板级内核参数（PCIe PM 规避），必须放在 androidboot.* 之后 */
+	rkweb_cmdline_extend();
 
 	/*
 	 * Initrd fixup: remove unused "initrd=0x...,0x...",

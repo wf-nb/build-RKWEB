@@ -20,6 +20,11 @@ OUT="$ROOT/out"
 FULL_SIZE=16777216
 IDB_OFF=0x8000
 FIT_OFF=0x800000
+# idblock 格式：rksd = 平铺（eMMC/SD），rkspi = 每 4KB 只用前 2KB（SPI NOR
+# 的 BootROM 只认这种，见 tools/rkspi.c 头注释）；board.conf 里可覆盖。
+IDB_TYPE="${IDB_TYPE:-rksd}"
+# 这三条是 MMC 板的默认值，board.conf 里可以覆盖（例如 SPI NOR 板：
+# IDB_OFF=0x0、IDB_TYPE=rkspi、FIT_OFF=0x800000、FULL_SIZE=16777216）
 
 # 板名 -> 板子目录。先认 "SoC/板子"，再认唯一的 "板子"。
 # 0=成功（打印目录） 1=找不到 2=有歧义（候选已打到 stderr）
@@ -117,6 +122,9 @@ NAME=""; DESC=""; DEFCONFIG=""; INI=""; DIST=""; SOC=""; DDR_BIN=""; TARGETS=""
 SOC="${SOC:-$(basename "$(dirname "$BDIR")")}"
 DIST="${DIST:-$NAME}"
 [ -n "$ENV_DDR_BIN" ] && DDR_BIN="$ENV_DDR_BIN"
+# 布局项允许临时用环境变量覆盖，方便一晚上出多个对照包
+IDB_TYPE="${ENV_IDB_TYPE:-$IDB_TYPE}"
+IDB_OFFS="${ENV_IDB_OFFS:-${IDB_OFFS:-}}"
 
 case "$DDR_BIN" in
 	/*) DDR_PATH="$DDR_BIN" ;;
@@ -163,9 +171,18 @@ fi
 [ -n "$DDR_PATH" ] || { echo "board.conf 里没有 DDR_BIN"; exit 1; }
 [ -f "$DDR_PATH" ] || { echo "找不到 DDR bin: $DDR_PATH"; exit 1; }
 [ -f "$TREE/spl/u-boot-spl.bin" ] || { echo "缺少 $TREE/spl/u-boot-spl.bin，先编译"; exit 1; }
-echo "==> 生成 idblock（ddr bin + 本树 SPL，-n $SOC）"
+echo "==> 生成 idblock（ddr bin + 本树 SPL，-n $SOC，-T $IDB_TYPE）"
 cd "$TREE"
-./tools/mkimage -n "$SOC" -T rksd -d "$DDR_PATH:spl/u-boot-spl.bin" idblock.bin
+./tools/mkimage -n "$SOC" -T "$IDB_TYPE" -d "$DDR_PATH:spl/u-boot-spl.bin" idblock.bin
+./tools/mkimage -l idblock.bin | sed 's/^/    /'
+# 板级修正钩子：擦写工具会往 IDB 头里压 "SNOR" 块，把事先算好的 SHA256 弄坏，
+# 这里按实测值预先填好并重算哈希（详见 board/.../idb-fixup.py 头注释）。
+if [ -f "$BDIR/idb-fixup.py" ]; then
+	echo "==> 修正 idblock 头（SNOR 块 + 重算 SHA256）"
+	python3 "$BDIR/idb-fixup.py" idblock.bin \
+		${IDB_BOOT_FLAG:+--boot-flag "$IDB_BOOT_FLAG"} \
+		${IDB_SNOR:+--snor "$IDB_SNOR"}
+fi
 cd "$ROOT"
 
 [ "$DO_PACK" = 1 ] || exit 0
@@ -173,20 +190,27 @@ cd "$ROOT"
 mkdir -p "$OUT"
 SUFFIX=""
 [ -n "$TAG" ] && SUFFIX="-$TAG"
-FULL="$OUT/${DIST}-rkweb-16m${SUFFIX}.img"
+FULL="$OUT/${DIST}-rkweb-$(($FULL_SIZE / 1048576))m${SUFFIX}.img"
 FIT="$OUT/${DIST}-uboot${SUFFIX}.img"
 
-python3 - "$TREE/idblock.bin" "$TREE/uboot.img" "$FULL" "$FULL_SIZE" "$IDB_OFF" "$FIT_OFF" <<'PYEOF'
+python3 - "$TREE/idblock.bin" "$TREE/uboot.img" "$FULL" "$FULL_SIZE" "$FIT_OFF" "${IDB_OFFS:-$IDB_OFF ${IDB_OFF2:-}}" <<'PYEOF'
 import sys
-idb_p, fit_p, out_p, size, idb_off, fit_off = sys.argv[1:7]
+idb_p, fit_p, out_p, size, fit_off, offs = sys.argv[1:7]
 idb = open(idb_p, "rb").read()
 fit = open(fit_p, "rb").read()
-size, idb_off, fit_off = int(size), int(idb_off, 16), int(fit_off, 16)
+size, fit_off = int(size, 0), int(fit_off, 16)
 buf = bytearray(size)
-buf[idb_off:idb_off + len(idb)] = idb
+# idblock 可以放多份（BootROM 的偏移不确定时，几个候选位置都放，谁被读到谁生效）
+for o in offs.split():
+    o = int(o, 16)
+    if o + len(idb) > fit_off:
+        sys.exit("idblock @0x%x + %#x 压到 FIT @0x%x 上了" % (o, len(idb), fit_off))
+    buf[o:o + len(idb)] = idb
+    print("   idblock @0x%x" % o)
 buf[fit_off:fit_off + len(fit)] = fit
 open(out_p, "wb").write(buf)
-print("   idblock %d B + FIT %d B -> 16MiB" % (len(idb), len(fit)))
+print("   idblock %d B x %d 份 + FIT %d B -> %dMiB" %
+      (len(idb), len(offs.split()), len(fit), size >> 20))
 PYEOF
 
 cp -f "$TREE/uboot.img" "$FIT"
@@ -197,4 +221,4 @@ for f in "$FULL" "$FIT"; do
 	printf '  %-44s %10s B  %s\n' "$(basename "$f")" "$(stat -c%s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
 done
 echo
-echo "   整包：maskrom 写 0x0     FIT：写 0x800000"
+echo "   整包：maskrom 写 0x0（含 GPT/分区表）    FIT：写 $FIT_OFF"

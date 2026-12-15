@@ -1539,7 +1539,15 @@ static ulong rk3568_sfc_set_clk(struct rk3568_clk_priv *priv, ulong rate)
 	else if (rate >= OSC_HZ)
 		src_clk = SCLK_SFC_SEL_24M;
 	else
-		return -ENOENT;
+		/*
+		 * SCLK_SFC 最低的源就是 24MHz，没有分频。spi-nor 探测阶段会先
+		 * 把总线降到 1MHz 再读 ID（spi_set_speed_filter_dev(dev, 1000000)），
+		 * 原来这里 return -ENOENT，链路直接死在
+		 *     rockchip_sfc: set_freq=1000000Hz fail
+		 *     rockchip_sfc: Cannot set speed (err=-2)
+		 * 上。按"取最接近的支持频率"的语义，低于 24MHz 一律压到 24MHz。
+		 */
+		src_clk = SCLK_SFC_SEL_24M;
 
 	rk_clrsetreg(&cru->clksel_con[28],
 		     SCLK_SFC_SEL_MASK,

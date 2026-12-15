@@ -77,6 +77,9 @@ config ROCKCHIP_COMMON_STACK_ADDR
 config TEXT_BASE
 	default 0x00a00000
 
+# rkweb 板（NSY-G68-Plus）：必须排在 evb_rk3568 之前，
+# 它给出的 SYS_BOARD/SYS_CONFIG_NAME 默认值只在 RKWEB_RK3568=y 时成立
+source "board/rockchip/rkdev/Kconfig.rk3568"
 source "board/rockchip/evb_rk3568/Kconfig"
 source "board/anbernic/rgxx3_rk3566/Kconfig"
 source "board/hardkernel/odroid_m1/Kconfig"

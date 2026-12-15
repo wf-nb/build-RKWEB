@@ -850,6 +850,7 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 	bool keepgpt = true;
 	bool verify = true;
 	int tgt, ret;
+	bool sf_fallback = false;
 
 	if (rkweb_dump_busy()) {
 		send_error(c, 409, "partition export in progress");
@@ -866,12 +867,25 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 		tgt = w->self;
 	else
 		tgt = rkweb_target_index(w->self_id);
+	if (tgt < 0)
+		/* 板子的 U-Boot 在 SPI NOR 上，NOR 不在常规目标列表里，按需补进来 */
+		tgt = rkweb_target_ensure_mtd();
 	if (tgt < 0) {
-		send_error(c, 404, "boot device not found");
+		/*
+		 * 本构建没开 CONFIG_MTD_BLK，spi_flash_std_bind() 不建 mtd_blk，
+		 * NOR 压根没有 blk_desc，blk 通道不可用。改成 spi_flash_* 直写，
+		 * 网页这边的接口不变。
+		 */
+		printf("rkweb: NOR 没有块设备，改用 spi_flash 直写\n");
+		sf_fallback = true;
+	}
+	if (!sf_fallback && size > w->tgt[tgt].bytes) {
+		send_error(c, 413, "image does not fit the device");
 		return 0;
 	}
-	if (size > w->tgt[tgt].bytes) {
-		send_error(c, 413, "image does not fit the device");
+	/* u-boot 槽位 0x800000 起算 4 MiB，超了就会压到 env 之前那段保留区 */
+	if (sf_fallback && size > 0x400000) {
+		send_error(c, 413, "image is larger than the 4 MiB u-boot slot");
 		return 0;
 	}
 	/* 太小的文件多半选错了，别让它从偏移 0 把 idblock 啃掉一块 */
@@ -920,7 +934,10 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 	 * 只写 uboot 分区本体（设备 8 MiB 起）。以前从盘偏移 0 整段灌 16 MiB，
 	 * 镜像里 security/trust 那两段是零填充，会直接把 ATF 清零，系统起不来。
 	 */
-	ret = rkweb_job_begin(tgt, 0x800000, size, keepenv, NULL, verify);
+	if (sf_fallback)
+		ret = rkweb_job_begin_sf(0x800000, size, keepenv, verify);
+	else
+		ret = rkweb_job_begin(tgt, 0x800000, size, keepenv, NULL, verify);
 	if (ret) {
 		switch (ret) {
 		case -EBUSY:  send_error(c, 409, "another flash is running"); break;
@@ -928,7 +945,12 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 		case -ERANGE: send_error(c, 413, "image does not fit the device"); break;
 		case -EROFS:  send_error(c, 403, "target is read-only"); break;
 		case -ENOMEM: send_error(c, 507, "no memory for the write window"); break;
-		case -ENODEV: send_error(c, 404, "target disappeared"); break;
+		case -ENODEV:
+			if (sf_fallback)
+				send_error(c, 500, "SPI NOR not accessible");
+			else
+				send_error(c, 404, "target disappeared");
+			break;
 		default:      send_error(c, 400, "invalid parameters"); break;
 		}
 		return 0;
@@ -940,14 +962,16 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 		return 0;
 	}
 	/* 跳过区间之外再加一层保险：写前备份 GPT，写完回写 */
-	if (keepgpt && rkweb_job_keep_gpt(true)) {
+	if (!sf_fallback && keepgpt && rkweb_job_keep_gpt(true)) {
 		rkweb_job_drop();
 		send_error(c, 500, "cannot back up the partition table");
 		return 0;
 	}
 
 	printf("rkweb: u-boot upgrade %s, %llu bytes, keepenv %d keepgpt %d verify %d\n",
-	       w->tgt[tgt].id, (unsigned long long)size, keepenv, keepgpt, verify);
+	       sf_fallback ? "spi0(nor direct)" : w->tgt[tgt].id,
+	       (unsigned long long)size, keepenv, keepgpt, verify);
+	printf("rkweb: u-boot 写到 0x800000，保护区 [%s]\n", skiplist);
 
 	c->body = 0;
 	c->state = ST_BODY;
@@ -1254,7 +1278,7 @@ static void handle_request(struct rkweb_conn *c)
 				return;
 			}
 			printf("rkweb: rescan requested from web\n");
-			rkweb_target_scan(NULL);
+			rkweb_target_rescan();
 			rkweb_targets_json(c->payload, sizeof(c->payload));
 			send_json(c, 200, c->payload);
 			return;
@@ -1488,8 +1512,16 @@ static err_t rkweb_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t er
 	}
 
 out:
-	if (c->used)
+	if (c->used) {
 		tcp_recved(pcb, len);
+		/*
+		 * 这一段里可能刚把几十秒的擦写干完（NOR 4 KiB 擦除、按窗口刷），
+		 * last_ms 还是进回调时的时间戳，不刷新的话下一轮 poll 立刻判
+		 * “upload stalled”并发 RST——正好写在数据都写完之后，网页却报
+		 * 连接中断。以“处理完的这一刻”作为新的静默起点。
+		 */
+		c->last_ms = get_timer(0);
+	}
 	pbuf_free(p);
 	return ERR_OK;
 }
@@ -1607,8 +1639,17 @@ void rkweb_http_poll(void)
 		if (!c->used)
 			continue;
 		if (c->state == ST_BODY) {
-			if (now - c->last_ms > RKWEB_STALL_MS) {
-				printf("rkweb: upload stalled\n");
+			/*
+			 * 作业正在写盘时，主循环是卡在擦写里出不来的，
+			 * "多久没收到包" 完全不代表链路断了 —— 只有真断流
+			 * （阈值放宽 10 倍）才中止，否则一律放行。
+			 */
+			ulong limit = rkweb_job_active() ?
+				      RKWEB_STALL_MS * 10 : RKWEB_STALL_MS;
+
+			if (now - c->last_ms > limit) {
+				printf("rkweb: upload stalled (%lu ms)\n",
+				       now - c->last_ms);
 				g_job.abort = true;
 				conn_abort(c);
 			}

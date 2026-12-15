@@ -34,8 +34,6 @@ int nvme_dev_state(char *buf, int len)
 {
 	struct nvme_dev *dev = nvme_gdev;
 	u32 vid = 0xdeadbeef, cmd = 0xdeadbeef, bar0 = 0xdeadbeef;
-	u32 lnk, ltssm;
-	int n;
 
 	if (!dev || !dev->udev)
 		return snprintf(buf, len, "no-nvme");
@@ -43,13 +41,17 @@ int nvme_dev_state(char *buf, int len)
 	dm_pci_read_config32(dev->udev, 0x00, &vid);
 	dm_pci_read_config32(dev->udev, 0x04, &cmd);
 	dm_pci_read_config32(dev->udev, 0x10, &bar0);
-	lnk = readl((void *)0xFE170000UL + 0x80);
-	ltssm = readl((void *)0xFE170000UL + 0x300);
 
-	n = snprintf(buf, len, "vid %04x cmd %04x bar0 %08x csts %08x lnk %08x ltssm %x",
-		 vid & 0xffff, cmd & 0xffff, bar0, readl(&dev->bar->csts),
-		 lnk, ltssm);
-	return n;
+	/*
+	 * 这里原来硬编码读 0xfe170080 / 0xfe170300 两个 PCIe APB 寄存器，
+	 * 是当初只开 pcie2x1 排查时留下的地址。三条控制器全启之后，
+	 * 这块 APB 在本板不可访问，一次 readl 就是外部异常（SEA），
+	 * 直接把 nvme_init 打死在 "Synchronous Abort"。
+	 * 链路状态由 PCIe 控制器驱动在 link up 时打印，这里只留 PCI 配置
+	 * 空间和 NVMe 自己的 CSTS，都走已映射的 BAR。
+	 */
+	return snprintf(buf, len, "vid %04x cmd %04x bar0 %08x csts %08x",
+			vid & 0xffff, cmd & 0xffff, bar0, readl(&dev->bar->csts));
 }
 
 u32 nvme_alive(void)

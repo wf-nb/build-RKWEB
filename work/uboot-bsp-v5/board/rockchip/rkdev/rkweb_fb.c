@@ -18,6 +18,19 @@
 #include <video_rockchip.h>
 #include "rkweb.h"
 
+#if !CONFIG_IS_ENABLED(DRM_ROCKCHIP)
+/*
+ * 没有显示的板子（比如 NSY-G68-Plus）在 defconfig 里关掉了 DRM_ROCKCHIP，
+ * drivers/video/drm 里的 rockchip_show_bmp() 就不再参与链接。rkweb_fb_off()
+ * 里保留那次调用，运行期因为 fb_dev == NULL 会在前面就返回，走不到这里；
+ * 这里给个空实现只是为了链接过得去。
+ */
+int rockchip_show_bmp(const char *bmp)
+{
+	return -ENOSYS;
+}
+#endif
+
 #define FB_FONT_W	8
 #define FB_FONT_H	16
 

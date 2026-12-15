@@ -767,7 +767,15 @@ static int eqos_start(struct udevice *dev)
 			}
 		}
 
-		eqos->phy->node = eqos->phy_of_node;
+		/*
+		 * G68 适配：fixed-link 场景下 eqos->phy 是 fixed_phy_create()
+		 * 造出来的假 PHY，phydev->dev == NULL，phydev->node 已经指向
+		 * fixed-link 子节点。这里若无条件覆盖成 phy_of_node（本板没有
+		 * phy-handle，它是 ofnode_null），phy_get_ofnode() 就会退回
+		 * dev_ofnode(NULL)，读到一个不可映射的地址 -> Synchronous Abort。
+		 */
+		if (ofnode_valid(eqos->phy_of_node))
+			eqos->phy->node = eqos->phy_of_node;
 		ret = phy_config(eqos->phy);
 		if (ret < 0) {
 			pr_err("phy_config() failed: %d\n", ret);
@@ -1089,6 +1097,86 @@ static void eqos_stop(struct udevice *dev)
 	debug("%s: OK\n", __func__);
 }
 
+/*
+ * G68 专用：FBE 是"致命总线错误"，一旦置位 DMA 会关掉全部总线访问，
+ * 只能靠 SWR 软复位解开。所以每次试验都必须 复位 -> 完整重配 -> kick。
+ */
+static int g68_swr(void)
+{
+	int i;
+
+	writel(0x00000001, (void *)0xfe2a1000);
+	for (i = 0; i < 300; i++) {
+		if (!(readl((void *)0xfe2a1000) & 0x00000001))
+			return 0;
+		udelay(1000);
+	}
+
+	return -1;
+}
+
+static void g68_dma_prog(u32 sysbus, u32 ch0ctl, u32 txctl, u32 rxctl,
+			 u32 tqs, u32 txbase, u32 txlen, u32 rxbase, u32 rxlen)
+{
+	writel(0x00000000, (void *)0xfe2a1004);
+	writel((tqs << 16) | 0x0000000a, (void *)0xfe2a0d00);
+	writel(0x00000000, (void *)0xfe2a1100);
+	writel(ch0ctl, (void *)0xfe2a1100);
+	writel(txctl, (void *)0xfe2a1104);	/* 不带 ST */
+	writel(rxctl, (void *)0xfe2a1108);
+	writel(sysbus, (void *)0xfe2a1004);
+	writel(0x00000000, (void *)0xfe2a1110);
+	writel(txbase, (void *)0xfe2a1114);
+	writel(0x00000000, (void *)0xfe2a1118);
+	writel(rxbase, (void *)0xfe2a111c);
+	writel(txlen, (void *)0xfe2a112c);
+	writel(rxlen, (void *)0xfe2a1130);
+	writel(rxbase + (rxlen + 1) * 64, (void *)0xfe2a1128);
+	writel(0xffffffff, (void *)0xfe2a1160);
+}
+
+static __maybe_unused int g68_desc_wait(struct eqos_desc *d, int ms)
+{
+	int i;
+
+	for (i = 0; i < ms; i++) {
+		invalidate_dcache_range((ulong)d, (ulong)d + 64);
+		if (!(readl(&d->des3) & 0x80000000UL))
+			return 0;
+		udelay(1000);
+	}
+
+	return -1;
+}
+
+static void g68_st_decode(u32 st)
+{
+	printf("g68: st=%08x [%s%s%s%s%s%s%s%s]\n", st,
+	       (st & 0x00000002) ? "TPS " : "",
+	       (st & 0x00000004) ? "TBU " : "",
+	       (st & 0x00000020) ? "TUF " : "",
+	       (st & 0x00001000) ? "FBE " : "",
+	       (st & 0x00000100) ? "RPS " : "",
+	       (st & 0x00000080) ? "RBU " : "",
+	       (st & 0x00004000) ? "AIS " : "",
+	       (st & 0x00008000) ? "NIS " : "");
+}
+
+static int __maybe_unused g68_tx_poll(struct eqos_priv *eqos, int ms)
+{
+	struct eqos_desc *d = eqos_get_desc(eqos, 0, false);
+	int i;
+
+	for (i = 0; i < ms; i++) {
+		eqos->config->ops->eqos_inval_desc(d);
+		if (!(readl(&d->des3) & EQOS_DESC3_OWN))
+			return 0;
+		udelay(1000);
+	}
+
+	return -1;
+}
+
 static int eqos_send(struct udevice *dev, void *packet, int length)
 {
 	struct eqos_priv *eqos = dev_get_priv(dev);
@@ -1103,6 +1191,65 @@ static int eqos_send(struct udevice *dev, void *packet, int length)
 		printf("eqos: send length %d > %d, dropped\n", length,
 		       EQOS_MAX_PACKET_SIZE);
 		return -EMSGSIZE;
+	}
+
+	/* G68 诊断：前两次发送时把 DMA/MTL 的真实状态打出来 */
+	{
+		static int g68_tx_dbg;
+		static int g68_st_dbg;
+
+		if (g68_st_dbg < 2) {
+			struct eqos_desc *rx0 = eqos_get_desc(eqos, 0, true);
+			unsigned long a;
+			u32 v, z, o;
+			int k;
+
+			printf("g68: desc_size=%u hwfeat0=%08x hwfeat1=%08x status=%08x\n",
+			       eqos->desc_size,
+			       readl(&eqos->mac_regs->hw_feature0),
+			       readl(&eqos->mac_regs->hw_feature1),
+			       readl((void *)0xfe2a1160));
+
+			/* RX 侧有没有在消费描述符：有就说明 DMA 主口活着 */
+			for (k = 0; k < 100; k++) {
+				eqos->config->ops->eqos_inval_desc(rx0);
+				if (!(readl(&rx0->des3) & EQOS_DESC3_OWN))
+					break;
+				udelay(1000);
+			}
+			printf("g68: rxdma %s after %dms rx0.des3=%08x mtlrxq0=%08x\n",
+			       k < 100 ? "MOVED" : "IDLE", k,
+			       readl(&rx0->des3), readl((void *)0xfe2a0d30));
+
+			/* 通道寄存器整段扫描：o=原值 z=写0后 ones=写全1后 */
+			for (a = 0xfe2a1100; a <= 0xfe2a116c; a += 4) {
+				v = readl((void *)a);
+				writel(0xffffffff, (void *)a);
+				o = readl((void *)a);
+				writel(0x00000000, (void *)a);
+				z = readl((void *)a);
+				writel(v, (void *)a);
+				printf("g68: reg %08lx o=%08x z=%08x ones=%08x\n",
+				       a, v, z, o);
+			}
+			g68_st_dbg++;
+		}
+
+		if (g68_tx_dbg < 2) {
+			printf("g68: txdbg SEL31=%08x MODE=%08x SYSBUS=%08x CH0CTL=%08x\n",
+			       readl((void *)0xfdd2017c),
+			       readl(&eqos->dma_regs->mode),
+			       readl(&eqos->dma_regs->sysbus_mode),
+			       readl(&eqos->dma_regs->ch0_control));
+			printf("g68: txdbg TXCTL=%08x TXDESC=%08x TAIL=%08x MTLTXQ0=%08x MACCFG=%08x CH0ST=%08x\n",
+			       readl(&eqos->dma_regs->ch0_tx_control),
+			       readl(&eqos->dma_regs->ch0_txdesc_list_address),
+			       readl(&eqos->dma_regs->ch0_txdesc_tail_pointer),
+			       readl(&eqos->mtl_regs->txq0_operation_mode),
+			       readl(&eqos->mac_regs->configuration),
+			       readl((void *)0xfe2a1160));
+			g68_tx_dbg++;
+		}
 	}
 
 	memcpy(eqos->tx_dma_buf, packet, length);
@@ -1125,6 +1272,170 @@ static int eqos_send(struct udevice *dev, void *packet, int length)
 
 	writel((ulong)eqos_get_desc(eqos, eqos->tx_desc_idx, false),
 		&eqos->dma_regs->ch0_txdesc_tail_pointer);
+
+	/* G68: tail 有了待发描述符之后再 kick TX，顺序反过来通道会停在 stopped */
+	setbits_le32(&eqos->dma_regs->ch0_tx_control,
+		     EQOS_DMA_CH0_TX_CONTROL_ST);
+	{
+		static int g68_fix;
+
+		/*
+		 * 探针已验收完毕（FBE 归因 ATF、DMA 读写内存、TX/RX 均通）。
+		 * 但探针会打乱 DMA 的 CUR_TX_DESC 与描述符环的对应关系，
+		 * 导致真实发送永远等不到自己那格。故保留代码、不执行。
+		 */
+		if (g68_fix < 0) {
+			u32 hwfeat0 = readl((void *)0xfe2a011c);
+			ulong txbase = (ulong)eqos->tx_descs;
+			ulong rxbase = (ulong)eqos->rx_descs;
+			int n;
+
+			g68_fix++;
+			printf("g68: hwfeat0=%08x tx_fifo_code=%d rx_fifo_code=%d\n",
+			       hwfeat0, (hwfeat0 >> 10) & 0xf, (hwfeat0 >> 6) & 0xf);
+			printf("g68: gmac1 ver=%08x\n", readl((void *)0xfe010110));
+			{
+				u32 *dg = (u32 *)0x1f000000;
+				int i;
+
+				if (dg[0] == 0x52474653) {
+					for (i = 0; i < 24; i += 4) {
+						printf("g68: sgrf %02x b %08x %08x %08x %08x\n",
+						       0x10 + 4 * i, dg[1 + i], dg[2 + i],
+						       dg[3 + i], dg[4 + i]);
+						printf("g68: sgrf %02x a %08x %08x %08x %08x\n",
+						       0x10 + 4 * i, dg[25 + i], dg[26 + i],
+						       dg[27 + i], dg[28 + i]);
+					}
+				} else {
+					printf("g68: no sgrf dump magic=%08x\n", dg[0]);
+				}
+			}
+
+			/*
+			 * OWN=0 的用途：DMA 若能把描述符读出来，会看到"不归我"，
+			 * 停在 TBU(描述符不可用)，不会报 FBE；若照样 FBE，就是
+			 * 连总线读这一步都被拒了。cur 有没有前移是硬证据。
+			 */
+			for (n = 0; n < 4; n++) {
+				u32 tl = (n < 2) ? 0 : 15;
+				ulong tb = (n < 2) ? 0x10000000 : txbase;
+				ulong buf = (n < 2) ? 0x10001000 : (ulong)eqos->tx_dma_buf;
+				int own = n & 1;
+				struct eqos_desc *d = (struct eqos_desc *)tb;
+
+				memset((void *)buf, 0x5a, length);
+				flush_dcache_range(buf, buf + roundup(length, 64));
+
+				memset(d, 0, 128);
+				d[0].des0 = (u32)buf;
+				d[0].des1 = 0;
+				d[0].des2 = length;
+				mb();
+				/* own=0：故意不给 OWN，own=1：正常待发描述符 */
+				d[0].des3 = own ? (0xb0000000UL | length) : 0;
+				flush_dcache_range((ulong)d, (ulong)d + 128);
+
+				if (g68_swr())
+					printf("g68: ph%d SWR timeout\n", n);
+
+				g68_dma_prog(0x0002000e, 0x00190000, 0x00200010,
+					     0x00080c80, 0x3f, (u32)tb, tl,
+					     (u32)rxbase, 255);
+				writel((u32)(tb + 64), (void *)0xfe2a1120);
+				writel(0x00200010 | 0x1, (void *)0xfe2a1104);
+				udelay(2000);
+
+				printf("g68: ph%d base=%08x own=%d %s cur=%08x curbuf=%08x mtl=%08x des3=%08x\n",
+				       n, (u32)tb, own,
+				       (readl(&d[0].des3) & 0x80000000UL) ? "no" : "done",
+				       readl((void *)0xfe2a1144),
+				       readl((void *)0xfe2a1154),
+				       readl((void *)0xfe2a0d08),
+				       readl(&d[0].des3));
+				g68_st_decode(readl((void *)0xfe2a1160));
+			}
+
+			/*
+			 * MAC 内部环回（GMAC_CONFIG_LM=BIT(12)）：发出去的帧在
+			 * GMII 边界直接回环给接收。通了说明 MAC/DMA 自身没问题，
+			 * 卡的是外部 GTX_CLK 或交换机；反之就是 MAC 发不出去。
+			 */
+			for (n = 0; n < 2; n++) {
+				ulong buf = (ulong)eqos->tx_dma_buf;
+				struct eqos_desc *td = (struct eqos_desc *)txbase;
+
+				memset((void *)buf, 0x5a, length);
+				flush_dcache_range(buf, buf + roundup(length, 64));
+
+				memset(td, 0, 128);
+				td[0].des0 = (u32)buf;
+				td[0].des1 = 0;
+				td[0].des2 = length;
+				mb();
+				td[0].des3 = 0xb0000000UL | length;
+				flush_dcache_range(txbase, txbase + 128);
+
+				if (g68_swr())
+					printf("g68: lb%d SWR timeout\n", n);
+				g68_dma_prog(0x0002000e, 0x00190000, 0x00200010,
+					     0x00080c80, 0x3f, (u32)txbase, 15,
+					     (u32)rxbase, 255);
+
+				/* n=0 开环回，n=1 不开（对照） */
+				writel(0x00302003 | (n ? 0 : (1 << 12)),
+				       (void *)0xfe2a0000);
+
+				writel((u32)(txbase + 64), (void *)0xfe2a1120);
+				writel(0x00200010 | 0x1, (void *)0xfe2a1104);
+				mdelay(20);
+
+				invalidate_dcache_range(rxbase, rxbase + 128);
+
+				printf("g68: lb%d maccfg=%08x txd3=%08x curtxbuf=%08x macdbg=%08x tfcsts=%d mtl=%08x rxd3=%08x rxb0=%08x rxb1=%08x\n",
+				       n, readl((void *)0xfe2a0000),
+				       readl((void *)(txbase + 12)),
+				       readl((void *)0xfe2a1154),
+				       readl((void *)0xfe2a0114),
+				       (int)((readl((void *)0xfe2a0114) >> 17) & 3),
+				       readl((void *)0xfe2a0d08),
+				       readl((void *)(rxbase + 12)),
+				       readl((void *)(rxbase + 0)),
+				       readl((void *)(rxbase + 4)));
+				g68_st_decode(readl((void *)0xfe2a1160));
+			}
+
+			/* 收尾：按驱动自己的配置复位重来一遍 */
+			g68_swr();
+			g68_dma_prog(0x0002000e, 0x00190000, 0x00200010, 0x00080c80,
+				     0x3f, (u32)txbase, 15, (u32)rxbase, 255);
+			/* SWR 会连 MAC 的 TE/RE 一起清掉，必须补回来，否则后面
+			 * 的 DHCP 一个包都发不出去 */
+			writel(0x00302003, (void *)0xfe2a0000);
+			printf("g68: probe done maccfg=%08x\n",
+			       readl((void *)0xfe2a0000));
+		}
+	}
+
+	/* G68 诊断：把刚写好、已 flush 的描述符按内存原样打出来 */
+	{
+		static int g68_desc_dbg;
+
+		if (g68_desc_dbg < 2) {
+			printf("g68: txdesc@%08lx des=%08x,%08x,%08x,%08x buf=%08lx\n",
+			       (ulong)tx_desc, readl(&tx_desc->des0),
+			       readl(&tx_desc->des1), readl(&tx_desc->des2),
+			       readl(&tx_desc->des3), (ulong)eqos->tx_dma_buf);
+			printf("g68: ring txbase=%08lx txaddr=%08x txring=%08x rxaddr=%08x rxring=%08x tail=%08x\n",
+			       (ulong)eqos->tx_descs,
+			       readl(&eqos->dma_regs->ch0_txdesc_list_address),
+			       readl(&eqos->dma_regs->ch0_txdesc_ring_length),
+			       readl(&eqos->dma_regs->ch0_rxdesc_list_address),
+			       readl(&eqos->dma_regs->ch0_rxdesc_ring_length),
+			       readl(&eqos->dma_regs->ch0_txdesc_tail_pointer));
+			g68_desc_dbg++;
+		}
+	}
 
 	for (i = 0; i < 1000000; i++) {
 		eqos->config->ops->eqos_inval_desc(tx_desc);

@@ -56,6 +56,11 @@ struct rkweb_target {
 	struct blk_desc *desc;
 	u64 bytes;
 	bool ro;
+	/*
+	 * 不进 /api/targets 的下拉框，但内部仍可作为作业目标。
+	 * 目前只有 SPI NOR 用它：升级 U-Boot 要写它，刷系统镜像不该让用户选它。
+	 */
+	bool hidden;
 	char id[RKWEB_ID_LEN];
 	char label[48];
 	char pname[RKWEB_ID_LEN];	/* 父设备名，排查重复注册用 */
@@ -71,6 +76,13 @@ struct rkweb_job {
 	bool preserve;
 	int tgt;
 	struct blk_desc *desc;
+	/*
+	 * SPI NOR 直写模式：本构建没有 CONFIG_MTD_BLK，NOR 没有 blk_desc，
+	 * 升级 U-Boot 改走 spi_flash_* 直接擦写，此时 desc 为 NULL，
+	 * 对齐/填充一律用 blksz（擦除粒度）。
+	 */
+	bool sf_mode;
+	u32 blksz;
 	u64 offset;
 	u64 size;
 	u64 got;
@@ -183,9 +195,13 @@ void rkweb_fb_show(const char *title, const char *l1, const char *l2,
 
 /* rkweb_target.c */
 void rkweb_target_scan(const char *only);
+void rkweb_target_rescan(void);
+void rkweb_note_scan(void);
 int rkweb_target_index(const char *id);
 int rkand_gpt_list(struct blk_desc *desc, char *buf, int len);
 struct blk_desc *rkweb_target_desc(int idx);
+/* SPI NOR 不在常规目标列表（只遍历 UCLASS_BLK），升级 U-Boot 时按需补入 */
+int rkweb_target_ensure_mtd(void);
 bool rkweb_region_hit(u64 off, u64 len);
 bool rkweb_region_next(u64 from, u64 end, u64 *start, u64 *stop);
 int rkweb_targets_json(char *buf, int len);
@@ -194,6 +210,8 @@ unsigned long rkweb_ram_mb(void);
 /* rkweb_write.c */
 int rkweb_job_begin(int tgt, u64 offset, u64 size, bool preserve,
 		    const u8 *sha, bool verify);
+/* 没有 blk 设备时直写 SPI NOR（升级 U-Boot 用） */
+int rkweb_job_begin_sf(u64 offset, u64 size, bool preserve, bool verify);
 int rkweb_job_set_skip(const char *spec);
 /* 备份盘头 34 个扇区（MBR+GPT 主表），作业结束时回写 */
 int rkweb_job_keep_gpt(bool on);
@@ -201,6 +219,7 @@ int rkweb_job_set_segments(const char *spec);
 int rkweb_job_push(const u8 *buf, u32 len);
 int rkweb_job_end(void);
 void rkweb_job_drop(void);
+bool rkweb_job_active(void);
 int rkweb_job_json(char *buf, int len);
 
 /* rkweb_dump.c */

@@ -12,6 +12,8 @@ board/
     telpo-v15b/
     x0/
     x10/
+  rk3568/
+    nsy-g68-plus/       NSY-G68-Plus（4LAN+1WAN RTL8367S / 16MB SPI NOR 启动 / M.2 / 无 eMMC / 无显示）
   rk3576/
     demo/               示范板：新 SoC 的起点，可直接编译
 ```
@@ -47,6 +49,7 @@ TARGETS="mmc0 nvme0 scsi0 usb0"             # 本板可刷的目标（页面用�
 | rk3588/x10 | `rkdev-x10_defconfig` | `rk3588-toybrick-x10-over.dtsi`、`-u-boot.dtsi`、`rk3588-toybrick-x10.dts` |
 | rk3588/x0 | `rkdev-x0_defconfig` | `rk3588-toybrick-x0-over.dtsi`、`-u-boot.dtsi`、`rk3588-toybrick-x0.dts` |
 | rk3588/telpo-v15b | `rkdev-telpo-v15b_defconfig` | `rk3588-telpo-v15b-*.dtsi`、`rk3588-telpo-v15b.dts`、`-u-boot.dtsi` |
+| rk3568/nsy-g68-plus | `rkdev-nsy-g68-plus_defconfig` | `rk3568-nsy-g68-plus-over.dtsi`、`-u-boot.dtsi`、`rk3568-nsy-g68-plus.dts`、`RK3568TRUST-nontee.ini`、`rkdev-rk3568.h` |
 | rk3576/demo | `rk3576`（厂商 EVB） | `RK3576TRUST-nontee.ini`（非 TEE 的 TRUST ini）；dts 直接用树里的 `rk3576-evb.dts` |
 
 ## 加一块新板（同 SoC）

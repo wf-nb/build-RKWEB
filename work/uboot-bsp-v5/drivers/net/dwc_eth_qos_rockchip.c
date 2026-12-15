@@ -17,6 +17,7 @@
 #include <reset.h>
 #include <syscon.h>
 #include <asm/gpio.h>
+#include <asm/io.h>
 #include <linux/delay.h>
 
 #include "dwc_eth_qos.h"
@@ -311,6 +312,8 @@ static int rk3568_set_to_rmii(struct udevice *dev)
 	return 0;
 }
 
+static void g68_gmac_clk_force(void);
+
 static int rk3568_set_gmac_speed(struct udevice *dev)
 {
 	struct eqos_priv *eqos = dev_get_priv(dev);
@@ -334,6 +337,14 @@ static int rk3568_set_gmac_speed(struct udevice *dev)
 	ret = clk_set_rate(&eqos->clk_tx, rate);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * G68：SCLK_GMAC0_RX_TX 带 CLK_SET_RATE_PARENT，上面这次 set_rate
+	 * 会把 CLKSEL_CON(31) 的 mux 重新指到 tx_div50/tx_div5（TX 时钟
+	 * 掉到 2.5M/25M，MTL TX FIFO 排不出去、DMA 拿不到描述符，
+	 * 表现就是 "eqos: TX timeout ... recovering"），所以这里再压一次。
+	 */
+	g68_gmac_clk_force();
 
 	return 0;
 }
@@ -999,12 +1010,187 @@ static int eqos_stop_resets_rk(struct udevice *dev)
 	return reset_assert_bulk(&data->resets);
 }
 
+/*
+ * G68 适配（2026-12-13）：WAN 口挂在 RTL8367S 的 EXT2(RGMII) 扩展口上，
+ * RK3568 的 GMAC 在这个配置下需要交换机提供 125M 的 RXC 才能完成
+ * DMA 软复位（DMA_MODE.SWR 靠外部时钟才能自清）。
+ * 本板 MDIO 地址 = 29（板级 dts 的 realtek,id = <29>）。
+ * 传输协议取自 Linux drivers/net/dsa/realtek/realtek-mdio.c：
+ *   写: 31=0x0E, 23=reg, 24=val, 21=0x03
+ *   读: 31=0x0E, 23=reg, 21=0x01, 读 25
+ * EXT2 寄存器取自 rtl8365mb.c：
+ *   0x13C3 DIGITAL_INTERFACE_SELECT(bit[3:0]=1 RGMII)
+ *   0x13C4 DIGITAL_INTERFACE_FORCE(bit12 EN, b7 NWAY, b6/b5 TX/RXPAUSE,
+ *          b4 LINK, b2 DUPLEX, b[1:0] SPEED=2->1000M)
+ *   0x13C5 EXT_RGMXF(b[2:0] RXdelay, b3 TXdelay)
+ */
+#define G68_MDIO_ADDR	((void *)0xfe2a0200)
+#define G68_MDIO_DATA	((void *)0xfe2a0204)
+#define G68_SW_MDIO_ADDR	29
+
+static int g68_mdio_wait(void)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		if (!(readl(G68_MDIO_ADDR) & 0x1))
+			return 0;
+		udelay(20);
+	}
+
+	return -1;
+}
+
+static void g68_mdio_wr(u32 pa, u32 reg, u32 val)
+{
+	g68_mdio_wait();
+	writel(val & 0xffff, G68_MDIO_DATA);
+	writel(((pa & 0x1f) << 21) | ((reg & 0x1f) << 16) |
+		       (5u << 8) | (1u << 2) | 1u, G68_MDIO_ADDR);
+	udelay(20);
+	g68_mdio_wait();
+}
+
+static u32 g68_mdio_rd(u32 pa, u32 reg)
+{
+	u32 v;
+
+	g68_mdio_wait();
+	v = readl(G68_MDIO_ADDR) & (1u << 4);	/* 保留 SKAP */
+	v |= ((pa & 0x1f) << 21) | ((reg & 0x1f) << 16) |
+	     (5u << 8) | (3u << 2) | 1u;
+	writel(v, G68_MDIO_ADDR);
+	udelay(20);
+
+	if (g68_mdio_wait())
+		return 0xdead;
+
+	return readl(G68_MDIO_DATA) & 0xffff;
+}
+
+static void g68_rtl_wr(u32 reg, u32 val)
+{
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 31, 0x000e);
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 23, reg & 0xffff);
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 24, val & 0xffff);
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 21, 0x0003);
+	udelay(50);
+}
+
+static u32 g68_rtl_rd(u32 reg)
+{
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 31, 0x000e);
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 23, reg & 0xffff);
+	g68_mdio_wr(G68_SW_MDIO_ADDR, 21, 0x0001);
+	udelay(50);
+
+	return g68_mdio_rd(G68_SW_MDIO_ADDR, 25);
+}
+
+/*
+ * 把 GMAC 的时钟树硬压到内部 cpll_125m，并打开 PHP/GMAC 的门。
+ * 之所以要独立成一个可以在多处重复调用的函数：clk 框架里的
+ * SCLK_GMAC0_RX_TX 带 CLK_SET_RATE_PARENT，driver 每次 adjust_link 调
+ * clk_set_rate(125M) 都可能把 mux 重新指到 tx_div50/tx_div5 上
+ * （TX 时钟变成 2.5M/25M），所以“最后一次说话”必须是这里。
+ */
+static void g68_gmac_clk_force(void)
+{
+	void *cru = (void *)0xfdd20000;
+	u32 v;
+
+	/* aclk/hclk/pclk_php（CLKGATE_CON(14) bit8/9/10）+ gmac0 六个门 */
+	writel(((0x7u << 8) << 16) | 0, cru + 0x338);
+	writel(((0x1F30u) << 16) | 0, cru + 0x33C);
+
+	/* aclk_php 选 gpll300（CLKSEL_CON(30) bit[1:0]） */
+	v = readl(cru + 0x178);
+	writel(v & ~0x3u, cru + 0x178);
+
+	/* CLKSEL_CON(31)：mac0_2top=cpll_125m, gmac0=clk_mac0_2top,
+	 * rgmii_speed=clk_gmac0, rx_tx=rgmii_speed
+	 */
+	v = readl(cru + 0x17C);
+	writel(v & ~((0x3u << 8) | (0x1u << 2) | (0x3u << 4) | 0x3u),
+	       cru + 0x17C);
+}
+
 static int eqos_start_resets_rk(struct udevice *dev)
 {
 	struct eth_pdata *pdata = dev_get_plat(dev);
 	struct rockchip_platform_data *data = pdata->priv_pdata;
+	int ret;
 
-	return reset_deassert_bulk(&data->resets);
+	ret = reset_deassert_bulk(&data->resets);
+	if (ret)
+		return ret;
+
+	/*
+	 * G68 适配（2026-12-13 实测）：这棵树里 rk3568_clk_ops 没有 .enable，
+	 * clk_enable() 是空操作。上板已确认：
+	 *   复位映射正确（拉 0x434 bit7，MAC_VER 立刻变 0x00000000），
+	 *   但 DMA_MODE.SWR 一直清不掉 => DMA/TX 时钟域没有真的跑起来。
+	 * 三个候选按 Linux drivers/clk/rockchip/clk-rk3568.c + clk.h 精确定位：
+	 *   aclk_gmac0/pclk_gmac0/clk_mac0_2top = CLKGATE_CON(15)=0x33C bit5/6/7
+	 *   aclk_php/hclk_php/pclk_php         = CLKGATE_CON(14)=0x338 bit8/9/10
+	 *   SCLK_GMAC0 mux / mac0_2top mux     = CLKSEL_CON(31)=0x17C
+	 *                                        bit2 / bit[9:8] / bit[5:4] / bit[1:0]
+	 * 板级 dts 的 assigned-clock-parents 只给 SCLK_GMAC0_RX_TX 一个父时钟，
+	 * SCLK_GMAC0 自己仍停在 BootROM 值 gmac0_clkin（本板没有外部 125M），
+	 * 所以这里直接把 mux 全部强制到 cpll_125m 内部源。
+	 */
+	{
+		static int g68_dbg;
+		void *cru = (void *)0xfdd20000;
+
+		if (g68_dbg < 2)
+			printf("g68: SEL30=0x%08x SEL31=0x%08x CPLL%08x/%08x VER=0x%08x MODE=0x%08x\n",
+			       readl(cru + 0x178), readl(cru + 0x17C),
+			       readl(cru + 0x60), readl(cru + 0x64),	/* CON0/CON1 */
+			       readl((void *)0xfe2a0110), readl((void *)0xfe2a1000));
+
+		/* 1)-3) 时钟门 + mux 全部压到 cpll_125m */
+		g68_gmac_clk_force();
+		udelay(200);
+
+		if (g68_dbg < 2) {
+			/*
+			 * 5) RTL8367S：把 EXT2 口切成 RGMII 并强制 1000M 建链。
+			 *    有了这条，交换机才会往 GMAC 送 125M RXC，
+			 *    DMA 软复位才可能自清。
+			 */
+			u32 id, ver, sel, rgmxf;
+
+			id = g68_rtl_rd(0x1300);
+			ver = g68_rtl_rd(0x1301);
+			printf("g68: switch id=0x%04x ver=0x%04x\n", id, ver);
+
+			if (id != 0xffff && id != 0xdead) {
+				sel = g68_rtl_rd(0x13c3);
+				g68_rtl_wr(0x13c3, (sel & ~0xfu) | 0x1);
+				rgmxf = g68_rtl_rd(0x13c5);
+				g68_rtl_wr(0x13c5, 0);
+				g68_rtl_wr(0x13c4, 0x1076);
+				udelay(20000);
+
+				printf("g68: ext2 sel %04x->%04x force %04x rgmxf %04x\n",
+				       sel, g68_rtl_rd(0x13c3),
+				       g68_rtl_rd(0x13c4), rgmxf);
+			}
+
+			/* 6) 再试一次 SWR */
+			writel(0xffff0000, (void *)0xfe2a1000);
+			udelay(100);
+			setbits_le32((void *)0xfe2a1000, 0x1);
+			udelay(20000);
+			printf("g68: SWR retry    -> MODE=0x%08x VER=0x%08x\n",
+			       readl((void *)0xfe2a1000), readl((void *)0xfe2a0110));
+
+			g68_dbg++;
+		}
+	}
+
+	return 0;
 }
 
 static int eqos_stop_clks_rk(struct udevice *dev)
@@ -1024,6 +1210,40 @@ static int eqos_start_clks_rk(struct udevice *dev)
 	struct eth_pdata *pdata = dev_get_plat(dev);
 	struct rockchip_platform_data *data = pdata->priv_pdata;
 	int tx_delay, rx_delay, ret;
+
+	/*
+	 * G68 适配（2026-12-13 实测）：本 BSP 的 RK3568 路径里没有任何
+	 * clk_enable()，完全依赖 CRU 复位默认值。这颗板上 GMAC 的
+	 * pclk/aclk/mac_clk_tx 没被打开，EQOS 的 DMA 软复位
+	 * DMA_MODE.SWR 就永远清不掉，日志是 "EQOS_DMA_MODE_SWR stuck"，
+	 * DHCP 因此每次都 "Could not start ethernet"。
+	 * 这里按 DT 的 clock-names 把 GMAC 时钟逐个打开，并把
+	 * stmmaceth / mac_clk_tx / clk_mac_speed 设到 125MHz（RGMII 千兆）。
+	 * 顺带把每个时钟的实际频率打出来，方便对着串口日志核对。
+	 */
+	{
+		static const char *const all_clks[] = {
+			"stmmaceth", "mac_clk_rx", "mac_clk_tx",
+			"clk_mac_refout", "aclk_mac", "pclk_mac",
+			"clk_mac_speed", "ptp_ref",
+		};
+		struct clk c;
+		int i;
+
+		/*
+		 * 只做“读一遍”的诊断，不再调 clk_set_rate：这棵树对 rk3568
+		 * 只实现了 get_rate/set_rate/set_parent（没有 .enable），
+		 * 而 SCLK_GMAC0_RX_TX 带 CLK_SET_RATE_PARENT，set_rate 会把
+		 * CLKSEL_CON(31) 的 mux 改到 tx_div50/tx_div5，反而毁掉 TX 时钟。
+		 * 时钟实际由 g68_gmac_clk_force() 直接压寄存器保证。
+		 */
+		for (i = 0; i < ARRAY_SIZE(all_clks); i++) {
+			if (clk_get_by_name(dev, all_clks[i], &c))
+				continue;
+			printf("g68: clk %-14s rate %lu\n", all_clks[i],
+			       (ulong)clk_get_rate(&c));
+		}
+	}
 
 	if (dm_gpio_is_valid(&eqos->phy_reset_gpio)) {
 		udelay(eqos->reset_delays[1]);
