@@ -159,9 +159,22 @@ static ulong _scsi_read(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
 	start = blknr;
 	blks = blkcnt;
 	if (uc_plat->max_bytes_per_req)
-		max_blks = uc_plat->max_bytes_per_req / block_dev->blksz;
+		max_blks = uc_plat->max_bytes_per_req / block_dev->rawblksz;
 	else
 		max_blks = SCSI_MAX_BLK;
+
+	/*
+	 * blknr/blkcnt are in raw device blocks here: scsi_read()/scsi_write()
+	 * divide 4K native LUN requests by rawsectsz before calling this helper.
+	 * Deriving max_blks from blksz (512) made it 8x too large on 4K LUNs;
+	 * reads larger than 32 MiB then overflowed UFS's 128-entry PRDT table
+	 * and corrupted heap objects.  Also clamp to the 16-bit READ/WRITE(10)
+	 * block count.
+	 */
+	if (max_blks > 0xffff)
+		max_blks = 0xffff;
+	if (!max_blks)
+		max_blks = 1;
 
 	debug("\nscsi_read: dev %d startblk " LBAF
 	      ", blccnt " LBAF " buffer %lx\n",
@@ -272,9 +285,22 @@ static ulong _scsi_write(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
 	start = blknr;
 	blks = blkcnt;
 	if (uc_plat->max_bytes_per_req)
-		max_blks = uc_plat->max_bytes_per_req / block_dev->blksz;
+		max_blks = uc_plat->max_bytes_per_req / block_dev->rawblksz;
 	else
 		max_blks = SCSI_MAX_BLK;
+
+	/*
+	 * blknr/blkcnt are in raw device blocks here: scsi_read()/scsi_write()
+	 * divide 4K native LUN requests by rawsectsz before calling this helper.
+	 * Deriving max_blks from blksz (512) made it 8x too large on 4K LUNs;
+	 * reads larger than 32 MiB then overflowed UFS's 128-entry PRDT table
+	 * and corrupted heap objects.  Also clamp to the 16-bit READ/WRITE(10)
+	 * block count.
+	 */
+	if (max_blks > 0xffff)
+		max_blks = 0xffff;
+	if (!max_blks)
+		max_blks = 1;
 
 	debug("\n%s: dev %d startblk " LBAF ", blccnt " LBAF " buffer %lx\n",
 	      __func__, block_dev->devnum, start, blks, (unsigned long)buffer);
