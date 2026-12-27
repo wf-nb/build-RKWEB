@@ -2971,9 +2971,10 @@ retry:
 
 		if (err) {
 #if !defined(CONFIG_XPL_BUILD) || defined(CONFIG_SPL_LIBCOMMON_SUPPORT)
+			/* 空卡槽属于常态，降为调试日志，不刷串口 */
 			if (!quiet)
-				log_err("Card did not respond to voltage select! : %d\n",
-					err);
+				log_debug("Card did not respond to voltage select! : %d\n",
+					  err);
 #endif
 			return -EOPNOTSUPP;
 		}

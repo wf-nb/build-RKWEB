@@ -22,6 +22,9 @@ config SYS_SOC
 	default "rk3576"
 
 source board/firefly/roc-pc-rk3576/Kconfig
+# rkweb 板（GGBoom A0）：必须排在 evb_rk3576 之前，
+# 它给出的 SYS_BOARD/SYS_CONFIG_NAME 默认值只在 RKWEB_RK3576=y 时成立
+source "board/rockchip/rkdev/Kconfig.rk3576"
 source board/rockchip/evb_rk3576/Kconfig
 
 config SYS_CONFIG_NAME

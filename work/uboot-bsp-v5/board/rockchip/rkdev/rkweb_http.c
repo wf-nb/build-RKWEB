@@ -1441,7 +1441,7 @@ static void handle_request(struct rkweb_conn *c)
 				 (env_get("rkweb_auto") &&
 				  !strcmp(env_get("rkweb_auto"), "1")) ? 1 : 0,
 				 (env_get("rkweb_order") && *env_get("rkweb_order")) ?
-				 env_get("rkweb_order") : "mmc,usb,nvme,scsi",
+				 env_get("rkweb_order") : "mmc,usb,nvme,scsi,ufs",
 				 (env_get("rkweb_prescan") &&
 				  !strcmp(env_get("rkweb_prescan"), "mmc")) ? 0 : 1,
 				 (env_get("rkweb_key_mode") &&

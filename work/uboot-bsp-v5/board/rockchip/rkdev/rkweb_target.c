@@ -9,6 +9,7 @@
 #include <dm/uclass.h>
 #include <dm/ofnode.h>
 #include <env.h>
+#include <bidram.h>
 #include <version.h>
 #include <init.h>
 #include <asm/io.h>
@@ -70,14 +71,34 @@ static bool rkweb_type_enabled(const char *name)
 }
 
 /*
+ * UFS 在 U-Boot 里是挂在 SCSI 框架下的一块逻辑盘：
+ *   blk 设备（UCLASS_BLK）-> 父 ufs_scsi（UCLASS_SCSI）-> 父 UFS 控制器（UCLASS_UFS）
+ * blk_desc->uclass_id 还是 UCLASS_SCSI，光看 desc 分不出 SATA 与 UFS，
+ * 所以往上翻两级父设备。rkweb 里把它单独叫 ufsN。
+ */
+static bool rkweb_blk_is_ufs(struct udevice *blk)
+{
+	struct udevice *scsi = dev_get_parent(blk);
+	struct udevice *ufs;
+
+	if (!scsi)
+		return false;
+	ufs = dev_get_parent(scsi);
+	return ufs && device_get_uclass_id(ufs) == UCLASS_UFS;
+}
+
+/*
  * only 非空时只枚举这一种接口（进页面只扫 eMMC/TF 用），
  * 否则按 DT 的 targets 列表 / 默认那几种。
+ * UFS 挂在 scsi 口上：老配置里只写了 scsi 的，也把 UFS 一并亮出来。
  */
 static bool rkweb_scan_want(const char *name, const char *only)
 {
 	if (only)
 		return !strcmp(name, only);
-	return rkweb_type_enabled(name);
+	if (rkweb_type_enabled(name))
+		return true;
+	return name && !strcmp(name, "ufs") && rkweb_type_enabled("scsi");
 }
 
 static void rkweb_target_add(struct rkweb_target *t, struct blk_desc *desc,
@@ -216,7 +237,9 @@ void rkweb_target_scan(const char *only)
 	for (i = 0; i < ARRAY_SIZE(ifaces) && !repeat; i++) {
 		int ret;
 
-		if (!rkweb_scan_want(ifaces[i].name, only))
+		if (!rkweb_scan_want(ifaces[i].name, only) &&
+		    !(ifaces[i].cls == UCLASS_SCSI &&
+		      rkweb_scan_want("ufs", only)))
 			continue;
 #if CONFIG_IS_ENABLED(PCI)
 		/*
@@ -284,6 +307,19 @@ void rkweb_target_scan(const char *only)
 	while (dev && w->ntgt < RKWEB_MAX_TARGETS) {
 		struct blk_desc *desc = dev_get_uclass_plat(dev);
 		const char *name = desc ? rkweb_iface_name(desc->uclass_id) : NULL;
+
+		if (name && !strcmp(name, "scsi") && rkweb_blk_is_ufs(dev))
+			name = "ufs";
+
+		/*
+		 * UFS 只有 LUN0 是用户数据区（这块 SAMSUNG 是 119 GiB）；
+		 * LUN1..3 是 UFS 规范里的 well-known LUN（4/8 MiB，给 Boot/诊断用），
+		 * 不是盘，不要当成 ufs1..ufs3 列出来。
+		 */
+		if (desc && name && !strcmp(name, "ufs") && desc->lun != 0) {
+			uclass_next_device(&dev);
+			continue;
+		}
 
 		if (desc && name && desc->lba && rkweb_scan_want(name, only)) {
 			struct udevice *pdev = dev_get_parent(dev);
@@ -592,6 +628,14 @@ unsigned long rkweb_ram_mb(void)
 	if (!sz) {
 		for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)
 			sz += gd->bd->bi_dram[i].size;
+#if CONFIG_IS_ENABLED(BIDRAM)
+		/*
+		 * 4G 以上的内存（RK3576 8G 板的高位 bank）不在 bi_dram[] 里：
+		 * SPL 把它放在 plat_bidram 的 base_u64/size_u64，要等
+		 * bidram_append_size() 才算进来。不加这一项 8G 板只显示 3G。
+		 */
+		sz += bidram_append_size();
+#endif
 	}
 	if (!sz)
 		sz = gd->ram_size;

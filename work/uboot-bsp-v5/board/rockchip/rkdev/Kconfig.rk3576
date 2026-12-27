@@ -1,0 +1,29 @@
+# rkweb 在 RK3576 上的板级选择（GGBoom A0）
+#
+# 和 Kconfig.rk3568 同样的套路：SYS_BOARD / SYS_CONFIG_NAME 是没有 prompt
+# 的符号，不能在 defconfig 里直接写死，所以加一个带 prompt 的开关
+# RKWEB_RK3576，由板子自己的 defconfig 打开，再用它带出默认值。
+#
+# 这个 source 必须排在 evb_rk3576 之前、也必须排在 rk3576/Kconfig 末尾
+# `config SYS_CONFIG_NAME default "rk3576_common"` 之前：同一符号多条
+# default 时 Kconfig 取第一条条件成立的。开关关着时本条条件不成立，
+# 其它 RK3576 板子（evb / roc-pc）行为不变。
+
+config RKWEB_RK3576
+	bool "rkweb web-flasher board on RK3576 (GGBoom A0)"
+	help
+	  Say Y here to build the rkweb web flasher for an RK3576 board.
+	  It reuses board/rockchip/rkdev (same board code as the RK3588
+	  boards and NSY-G68-Plus) but takes its memory map and ENV layout
+	  from include/configs/rk3576_common.h via rkdev-rk3576.h.
+
+	  Only the GGBoom A0 defconfig enables this.
+
+config SYS_BOARD
+	default "rkdev" if RKWEB_RK3576
+
+config SYS_VENDOR
+	default "rockchip" if RKWEB_RK3576
+
+config SYS_CONFIG_NAME
+	default "rkdev-rk3576" if RKWEB_RK3576

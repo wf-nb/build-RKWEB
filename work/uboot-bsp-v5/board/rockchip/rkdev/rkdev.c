@@ -16,6 +16,7 @@
 #include <asm/gpio.h>
 #include <power/regulator.h>
 #include <env.h>
+#include <i2c.h>
 #include <part.h>
 #include <stdio.h>
 #include <stdio_dev.h>
@@ -221,8 +222,98 @@ static bool rkdev_pwrkey_on(void)
 }
 
 #ifdef CONFIG_BUTTON
+#if CONFIG_IS_ENABLED(DM_I2C)
 /*
- * 电源键的引脚状态：1 按下 / 0 松开 / -1 这块板没有 gpio-keys 的 power 节点。
+ * PWR 键接在 RK806 PMIC 的 PWRON 引脚上（不在任何 gpio 上）。RK806 把
+ * PWRON 的边沿锁存到 INT_STS0(0x77)：bit0=PWRON_FALL(按下)、
+ * bit1=PWRON_RISE(松开)，写 1 清对应位。这里直接走 DM I2C 轮询状态位，
+ * 把两个边沿还原成“当前是否按着”，不去 probe rk8xx 驱动 —— 那个驱动
+ * 初始化时会改写 PWRON_KEY(0x76) 的长按关机配置，不能碰。
+ */
+#define RKDEV_RK806_I2C_BUS	1
+#define RKDEV_RK806_ADDR	0x23
+#define RKDEV_RK806_INT_STS0	0x77
+#define RKDEV_RK806_INT_MSK0	0x78
+#define RKDEV_RK806_PWRON_FALL	BIT(0)
+#define RKDEV_RK806_PWRON_RISE	BIT(1)
+
+static struct udevice *rkdev_pmic_chip;
+static int rkdev_pmic_down = -1;	/* -1 未初始化 / 0 松开 / 1 按下 */
+
+static int rkdev_pmic_pwrkey_state(void)
+{
+	static bool pmic_warned;
+	u8 sts, msk, clr;
+	int ret;
+
+	if (!rkdev_pmic_chip) {
+		struct udevice *bus;
+
+		ret = uclass_get_device_by_seq(UCLASS_I2C,
+					       RKDEV_RK806_I2C_BUS, &bus);
+		if (!ret)
+			ret = i2c_get_chip(bus, RKDEV_RK806_ADDR, 1,
+					   &rkdev_pmic_chip);
+		if (ret) {
+			rkdev_pmic_chip = NULL;
+			if (!pmic_warned) {
+				pmic_warned = true;
+				debug("rkweb: RK806 not found on i2c%d (%d)\n",
+				      RKDEV_RK806_I2C_BUS, ret);
+			}
+			return -1;
+		}
+
+		/* 打开 PWRON 按下/松开两个中断源，保证状态位会锁存 */
+		if (!dm_i2c_read(rkdev_pmic_chip, RKDEV_RK806_INT_MSK0,
+				 &msk, 1)) {
+			msk &= ~(RKDEV_RK806_PWRON_FALL |
+				 RKDEV_RK806_PWRON_RISE);
+			dm_i2c_write(rkdev_pmic_chip, RKDEV_RK806_INT_MSK0,
+				     &msk, 1);
+		}
+		printf("rkweb: PWR key on RK806 pmic (i2c%d@0x%02x)\n",
+		       RKDEV_RK806_I2C_BUS, RKDEV_RK806_ADDR);
+	}
+
+	ret = dm_i2c_read(rkdev_pmic_chip, RKDEV_RK806_INT_STS0, &sts, 1);
+	if (ret)
+		return -1;
+
+	clr = sts & (RKDEV_RK806_PWRON_FALL | RKDEV_RK806_PWRON_RISE);
+
+	if (rkdev_pmic_down < 0) {
+		/*
+		 * 第一次读只认“按下沿还在、松开沿没来”= 按键从上电起一直被
+		 * 按着；两个沿都有说明开机那一下早就松了，清掉重新计。
+		 */
+		rkdev_pmic_down = (clr & RKDEV_RK806_PWRON_FALL) &&
+				  !(clr & RKDEV_RK806_PWRON_RISE);
+	} else {
+		if (clr & RKDEV_RK806_PWRON_FALL)
+			rkdev_pmic_down = 1;
+		if (clr & RKDEV_RK806_PWRON_RISE)
+			rkdev_pmic_down = 0;
+	}
+
+	/* W1C：把看到的边沿位写回去清掉，避免下一轮重复计 */
+	if (clr)
+		dm_i2c_write(rkdev_pmic_chip, RKDEV_RK806_INT_STS0, &clr, 1);
+
+	return rkdev_pmic_down;
+}
+#else
+static int rkdev_pmic_pwrkey_state(void)
+{
+	return -1;
+}
+#endif
+
+/*
+ * 电源键的引脚状态：1 按下 / 0 松开 / -1 这块板没有可用的电源键。
+ *
+ * 首选 dt 的 /gpio-keys/power（GPIO 电平）；没有这个节点时改问 RK806 的
+ * PWRON 状态位（这块 GGBond 底板就是这种接法），返回值语义相同。
  *
  * 不能用 button_is_on(KEY_POWER) 顶替：板上 loader 键（adc-keys）的按键码
  * 也是 116，分不出按的是哪一颗，而两颗键的行为不一样 —— loader 键按一下
@@ -246,7 +337,7 @@ static int rkdev_pwrkey_state(void)
 	}
 
 	if (!desc.dev)
-		return -1;
+		return rkdev_pmic_pwrkey_state();
 
 	return dm_gpio_get_value(&desc) > 0 ? 1 : 0;
 }
@@ -536,10 +627,27 @@ static const struct rkdev_cls rkdev_cls_tab[] = {
 	{ "usb",  UCLASS_USB,  "usb start" },
 	{ "nvme", UCLASS_NVME, "pci enum; nvme scan" },
 	{ "scsi", UCLASS_SCSI, "scsi scan" },
+	{ "ufs",  UCLASS_SCSI, "scsi scan" },
 };
 
-const char *const rkdev_boot_classes[] = { "mmc", "usb", "nvme", "scsi" };
+const char *const rkdev_boot_classes[] = { "mmc", "usb", "nvme", "scsi", "ufs" };
 const int rkdev_boot_nclasses = ARRAY_SIZE(rkdev_boot_classes);
+
+/*
+ * UFS 盘在 DM 里挂成 UFS 控制器（UCLASS_UFS）-> ufs_scsi（UCLASS_SCSI）-> blk，
+ * blk 的 uclass_id 还是 UCLASS_SCSI，光看 desc 分不出 SATA 与 UFS，
+ * 往上看两级父设备即可。
+ */
+static bool rkdev_blk_is_ufs(struct udevice *blk)
+{
+	struct udevice *scsi = dev_get_parent(blk);
+	struct udevice *ufs;
+
+	if (!scsi)
+		return false;
+	ufs = dev_get_parent(scsi);
+	return ufs && device_get_uclass_id(ufs) == UCLASS_UFS;
+}
 
 /* "mmc" 命中整类，"mmc1" / "usb0" 只命中那一个设备 */
 static const struct rkdev_cls *rkdev_cls_find(const char *tok)
@@ -573,10 +681,29 @@ static const struct rkdev_cls *rkdev_cls_find(const char *tok)
  * "No bootflows found"）。这里补一条兜底：逐分区找 boot.scr，装到内存后
  * 把脚本里的 "mmc " 就地改成当前设备类型（3 字母，等长替换），再 source。
  */
+/*
+ * 以下四个加载地址必须落在 SoC 的 DRAM 窗口内。
+ *   RK3568: DRAM 从 0x00000000 起，沿用原值。
+ *   RK3576: DRAM 从 0x40000000 起（rk3576_common.h CFG_SYS_SDRAM_BASE），
+ *           沿用 RK3568 的低地址会直接 Data abort（far=0x0a000000）。
+ *   参考 rk3576_common.h 的默认 env：
+ *     kernel_addr_r=0x40400000 fdt_addr_r=0x48300000 ramdisk_addr_r=0x4a200000
+ *   scriptaddr 没有照抄默认 env 的 0x40500000：它会和 kernel_addr_r 的
+ *   增长区间重叠，而 image_locate_script() 是原地解析脚本，kernel 加载
+ *   时会把脚本本身覆盖掉。这里改用 0x4f000000（ramdisk 0x4a200000 与
+ *   fdtoverlay 0x52100000 之间，远离 U-Boot 重定位区 ~0xffd3xxxx）。
+ */
+#if CONFIG_IS_ENABLED(ROCKCHIP_RK3576)
+#define RKDEV_SCRIPT_ADDR	0x4f000000UL
+#define RKDEV_KERNEL_ADDR	0x40400000UL
+#define RKDEV_FDT_ADDR		0x48300000UL
+#define RKDEV_RAMDISK_ADDR	0x4a200000UL
+#else
 #define RKDEV_SCRIPT_ADDR	0x0a000000UL
 #define RKDEV_KERNEL_ADDR	0x02080000UL
 #define RKDEV_FDT_ADDR		0x0a100000UL
 #define RKDEV_RAMDISK_ADDR	0x0b000000UL
+#endif
 #define RKDEV_SCRIPT_MAX	0x40000
 
 static const char *rkdev_devtype(struct blk_desc *desc)
@@ -762,18 +889,31 @@ static void rkdev_initrd_stage(struct blk_desc *desc, const char *devtype,
 	char repl[40];
 	void *dst;
 
-	dst = map_sysmem(RKDEV_RAMDISK_ADDR, sz);
-	memcpy(dst, rkweb_initrd_start, sz);
-	unmap_sysmem(dst);
-
 	snprintf(cmd, sizeof(cmd), "load %s %d:%d 0x%lx initrd.uimg",
 		 devtype, desc->devnum, part, RKDEV_RAMDISK_ADDR);
-	if (!run_command(cmd, 0) && env_get_hex("filesize", 0) > 0)
+	if (!run_command(cmd, 0) && env_get_hex("filesize", 0) > 0) {
 		printf("rkweb: initramfs 用盘上的 initrd.uimg（%lu B）\n",
 		       env_get_hex("filesize", 0));
-	else
+	} else if (desc->uclass_id == UCLASS_NVME) {
+		/*
+		 * 内置 initramfs 只给 NVMe 启动用：它的 /init 里写死了等
+		 * /dev/nvme0n1p2（G68-Plus 的 fnOS 装在 NVMe 上），并加载
+		 * rockchip pcie3 phy 模块。UFS/SATA/eMMC/USB 的 root 不依赖
+		 * pcie3 phy，顶进去反而被这份 /init 接管：UFS 上永远等不到
+		 * nvme0n1p2（日志 "fnos-initrd: /dev/nvme0n1p2 never appeared"）。
+		 * 这类盘保持脚本里的 initrd_load_addr="-"（booti 的 "-" = 无 initrd），
+		 * 让内核直接按 root=PARTUUID 挂根。
+		 */
+		dst = map_sysmem(RKDEV_RAMDISK_ADDR, sz);
+		memcpy(dst, rkweb_initrd_start, sz);
+		unmap_sysmem(dst);
 		printf("rkweb: initramfs 用内置的（%u B）-> 0x%lx\n",
 		       (u32)sz, RKDEV_RAMDISK_ADDR);
+	} else {
+		printf("rkweb: %s 启动，盘上没有 initrd.uimg，保持脚本 initrd_load_addr=\"-\"（不注入内置 fnOS initrd）\n",
+		       devtype);
+		return;
+	}
 
 	snprintf(repl, sizeof(repl), "initrd_load_addr=0x%lx",
 		 RKDEV_RAMDISK_ADDR);
@@ -903,7 +1043,19 @@ static void rkdev_boot_dev(struct blk_desc *desc, const char *id)
 		printf("rkweb: %s 的厂商 boot.scr 执行完返回了\n", id);
 
 	printf("rkweb: scanning %s for Linux boot files\n", id);
-	snprintf(cmd, sizeof(cmd), "bootflow scan -bG %s", id);
+	{
+		char bdev[RKWEB_ID_LEN];
+
+		/*
+		 * bootstd 只认块设备接口名（scsi0 / mmc0 …），UFS 的逻辑盘在
+		 * bootdev 里是 scsiN；页面上的 id 是 ufs0，递进去之前换算回去。
+		 */
+		if (desc->uclass_id == UCLASS_SCSI)
+			snprintf(bdev, sizeof(bdev), "scsi%d", desc->devnum);
+		else
+			snprintf(bdev, sizeof(bdev), "%s", id);
+		snprintf(cmd, sizeof(cmd), "bootflow scan -bG %s", bdev);
+	}
 	run_command(cmd, 0);
 	printf("rkweb: %s bootflow returned\n", id);
 
@@ -939,7 +1091,12 @@ static void rkdev_boot_class(const struct rkdev_cls *c, const char *want)
 		struct blk_desc *desc = dev_get_uclass_plat(dev);
 
 		if (desc && desc->uclass_id == c->cls && desc->lba &&
-		    !desc->hwpart) {
+		    !desc->hwpart &&
+		    (c->cls != UCLASS_SCSI ||
+		     rkdev_blk_is_ufs(dev) == !strcmp(c->name, "ufs")) &&
+		    /* UFS 只有 LUN0 是用户数据区，LUN1.. 是 well-known LUN */
+		    !(c->cls == UCLASS_SCSI && rkdev_blk_is_ufs(dev) &&
+		      desc->lun != 0)) {
 			char id[RKWEB_ID_LEN];
 
 			snprintf(id, sizeof(id), "%s%d", c->name, desc->devnum);
@@ -956,7 +1113,7 @@ static void rkdev_boot_flow(void)
 	char list[64], *tok, *p;
 
 	snprintf(list, sizeof(list), "%s",
-		 (env && *env) ? env : "mmc,usb,nvme,scsi");
+		 (env && *env) ? env : "mmc,usb,nvme,scsi,ufs");
 	printf("rkweb: boot order %s\n", list);
 
 	for (tok = list; tok && *tok; tok = p) {
@@ -1035,11 +1192,12 @@ static int rkdev_boot_menu(void)
 		"eMMC",
 		"USB",
 		"NVMe",
+		"UFS",
 		"SATA",
 		"Web flasher",
 	};
 	static const char *const ids[] = {
-		"mmc1", "mmc0", "usb", "nvme", "scsi", NULL,
+		"mmc1", "mmc0", "usb", "nvme", "ufs", "scsi", NULL,
 	};
 	const int n = ARRAY_SIZE(items);
 	int sel = 0;
@@ -1136,6 +1294,8 @@ static const char *rkdev_boot_label(const char *id)
 		return "USB";
 	if (!strcmp(id, "nvme"))
 		return "NVMe";
+	if (!strncmp(id, "ufs", 3))
+		return "UFS";
 	if (!strcmp(id, "scsi"))
 		return "SATA";
 	return id;
@@ -1296,6 +1456,7 @@ U_BOOT_CMD(rkdevboot, 1, 0, do_rkdevboot,
  * DesignWare USB3 核"直接返回 -ENODEV，外层就打印 "Port not available."。
  * 这里按 Linux 的 gate 编号直接把 PD_PIPE / PD_USB 下的门全放开。
  */
+#if CONFIG_IS_ENABLED(ROCKCHIP_RK3568)
 #define G68_CRU_BASE		0xfdd20000UL
 #define G68_CLKGATE(n)		(G68_CRU_BASE + 0x300 + 4 * (n))
 #define G68_USB3_BASE		0xfcc00000UL
@@ -1309,6 +1470,10 @@ static void g68_gate_open(u32 reg, u32 mask)
 	writel((v & ~mask) | (mask << 16), (void *)(ulong)reg);
 }
 
+/*
+ * 这些地址是 RK3568 的 CRU / USB3OTG 寄存器，换 SoC 写过去就是踩别的外设
+ * （RK3576 上 0xfdd20000 根本不在 CRU 的地址段），所以只在 RK3568 上做。
+ */
 static void g68_usb_clk_force(void)
 {
 	u32 g10 = G68_CLKGATE(10), g16 = G68_CLKGATE(16);
@@ -1335,6 +1500,12 @@ static void g68_usb_clk_force(void)
 	       readl((void *)(ulong)g10), readl((void *)(ulong)g16),
 	       readl((void *)(ulong)(G68_USB3_BASE + G68_DWC3_GSNPSID)));
 }
+#else
+/* 非 RK3568：Clk 驱动自己管门控，这里什么都不用做 */
+static void g68_usb_clk_force(void)
+{
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* USB VBUS (5V rails switched by GPIO1_A4 / GPIO1_A1)                */
@@ -1357,9 +1528,12 @@ static void rkweb_usb_vbus_on(const char *path)
 	if (!ofnode_valid(node))
 		return;		/* 别的板子没有这一路，静默跳过 */
 
-	if (!uclass_get_device_by_ofnode(UCLASS_REGULATOR, node, &dev))
-		printf("rkweb: usb vbus %s: regulator enable ret %d\n", path,
-		       regulator_set_enable(dev, true));
+	if (!uclass_get_device_by_ofnode(UCLASS_REGULATOR, node, &dev)) {
+		ret = regulator_set_enable(dev, true);
+		if (ret)
+			printf("rkweb: usb vbus %s: regulator enable ret %d\n",
+			       path, ret);
+	}
 
 	/*
 	 * 不管 regulator 那一步结果如何，都把 GPIO 直接再拉一遍：
@@ -1370,13 +1544,16 @@ static void rkweb_usb_vbus_on(const char *path)
 	ret = gpio_request_by_name_nodev(node, "gpio", 0, &gpio,
 					 GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
 	if (ret) {
-		printf("rkweb: usb vbus %s: gpio request ret %d\n", path, ret);
+		/* -EBUSY：regulator-fixed 已经占用了这个 GPIO 并使能，属正常 */
+		if (ret != -EBUSY)
+			printf("rkweb: usb vbus %s: gpio request ret %d\n",
+			       path, ret);
 		return;
 	}
 
 	dm_gpio_set_value(&gpio, 1);
-	printf("rkweb: usb vbus %s: gpio%d -> %d\n", path,
-	       gpio.offset, dm_gpio_get_value(&gpio));
+	debug("rkweb: usb vbus %s: gpio%d -> %d\n", path,
+	      gpio.offset, dm_gpio_get_value(&gpio));
 }
 
 static const char *const rkweb_vbus_paths[] = {
@@ -1437,6 +1614,15 @@ static void rkweb_env_distro(void)
 {
 	const char *soc = env_get("soc");
 
+	#if CONFIG_IS_ENABLED(ROCKCHIP_RK3576)
+	env_set("soc", "rk3576");
+	env_set("serial_addr", ",0x2ad40000");
+	env_set("serial_port", "ttyS0");
+	env_set("extraboardargs",
+		"earlycon=uart8250,mmio32,0x2ad40000 ignore_loglevel loglevel=7");
+	printf("rkweb: distro env -> soc=rk3576 (原值 %s) serial=%s earlycon+loglevel=7 on\n",
+	       (soc && *soc) ? soc : "(空)", env_get("serial_port"));
+#else
 	env_set("soc", "rk3568");
 	env_set("serial_addr", ",0xfe660000");
 	env_set("serial_port", "ttyS2");
@@ -1451,6 +1637,7 @@ static void rkweb_env_distro(void)
 
 	printf("rkweb: distro env -> soc=rk3568 (原值 %s) serial=%s earlycon+loglevel=7 on\n",
 	       (soc && *soc) ? soc : "(空)", env_get("serial_port"));
+#endif
 }
 
 
@@ -1463,8 +1650,16 @@ static void rkweb_env_distro(void)
  * 内核自己给的三条规避参数就在这里补进 cmdline。
  * 想改/关：setenv rkweb_cmdline "xxx"（写 off 表示不追加）。
  */
+#if CONFIG_IS_ENABLED(ROCKCHIP_RK3576)
+/*
+ * RK3576 没有上面那条 runtime PM / root port 复位的回归（6.18.x 上 PCIe
+ * 链路稳定），默认不往内核命令行里塞参数；需要时再用 rkweb_cmdline 指定。
+ */
+#define RKWEB_CMDLINE_DEFAULT	""
+#else
 #define RKWEB_CMDLINE_DEFAULT \
 	"pcie_aspm=off pcie_port_pm=off nvme_core.default_ps_max_latency_us=0"
+#endif
 
 void rkweb_cmdline_extend(void)
 {
@@ -1474,7 +1669,7 @@ void rkweb_cmdline_extend(void)
 
 	if (!extra || !*extra)
 		extra = RKWEB_CMDLINE_DEFAULT;
-	if (!strcmp(extra, "off") || !strcmp(extra, "-"))
+	if (!extra || !*extra || !strcmp(extra, "off") || !strcmp(extra, "-"))
 		return;
 
 	cur = env_get("bootargs");

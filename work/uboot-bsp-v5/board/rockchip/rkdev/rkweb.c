@@ -519,6 +519,10 @@ static const char *rkweb_magic_map_cmd(const char *cmd)
 		return "nvme";
 	if (!strcmp(cmd, "sata") || !strcmp(cmd, "scsi"))
 		return "scsi";
+	if (!strcmp(cmd, "ufs"))
+		return "ufs";
+	if (!strcmp(cmd, "ufs0"))
+		return "ufs0";
 	return NULL;
 }
 

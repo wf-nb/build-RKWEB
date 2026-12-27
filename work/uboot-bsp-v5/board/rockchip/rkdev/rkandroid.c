@@ -2393,7 +2393,13 @@ static int rkand_gpt_partno(struct blk_desc *desc, const char *name)
  *      dtb -> fdt_addr_r(0x08300000)，中间文件用 0x0c000000 暂存；
  *   3. 用 rootfs 分区的 PARTUUID 组 bootargs，booti 下去。
  */
+#if defined(CONFIG_ROCKCHIP_RK3576)
+/* RK3576 DRAM 从 0x40000000 起；0x4f800000 在脚本区(0x4f000000)之后、
+ * fdtoverlay(0x52100000)之前，fnEnv.txt 这种小文件放这里安全 */
+#define RKL_SCRATCH	0x4f800000UL
+#else
 #define RKL_SCRATCH	0x0c000000UL
+#endif
 
 int rkand_boot_linux(void)
 {
@@ -2407,9 +2413,15 @@ int rkand_boot_linux(void)
 	if (!desc)
 		return -ENODEV;
 
+	#if defined(CONFIG_ROCKCHIP_RK3576)
+	kaddr = env_get_ulong("kernel_addr_r", 16, 0x40400000UL);
+	raddr = env_get_ulong("ramdisk_addr_r", 16, 0x4a200000UL);
+	faddr = env_get_ulong("fdt_addr_r", 16, 0x48300000UL);
+#else
 	kaddr = env_get_ulong("kernel_addr_r", 16, 0x00400000UL);
 	raddr = env_get_ulong("ramdisk_addr_r", 16, 0x0a200000UL);
 	faddr = env_get_ulong("fdt_addr_r", 16, 0x08300000UL);
+#endif
 
 	pnum = rkand_gpt_partno(desc, "BOOT");
 	if (!pnum)

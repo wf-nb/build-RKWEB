@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * GGBoom A0：DshanPi-A1 CM5 核心板（RK3576J，4GB LPDDR4X + eMMC）+ GGBond 底板
+ *
+ * U-Boot 视图。内核 dts 是 rk3576-ggboom-a0.dts（kernel 6.18 rockchip64
+ * 分支），这里只保留引导、刷机（网口 + USB）用得到的东西，其余（HDMI/VOP、
+ * PCIe、UFS、风扇、RTC、调压器 cpus 等）在 U-Boot 里没有驱动或不需要：
+ *
+ *   1. eMMC  : &sdhci（mmc0，HS400，唯一启动介质）
+ *   2. UFS   : &ufs（底板 UFS 座；rk3576-u-boot.dtsi 里已 status=okay/bootph-all，
+ *              U-Boot 走 drivers/ufs/ufs-rockchip.c，挂成 SCSI 逻辑盘，rkweb 里叫 ufs0；
+ *              UFS_RSTN/REFCLK 的 iomux 与复位脉冲由 mach-rockchip/rk3576/rk3576.c
+ *              的 rk_board_ufs_reset_device() 完成）
+ *   3. 串口   : &uart0，1500000n8（COM3 调试口）
+ *   4. 网口   : &gmac1 + &mdio1，YT8521（地址 0），rgmii-rxid，tx_delay 0x1a
+ *   5. USB   : drd0/drd1 host，u2phy0/u2phy1/usbdp_phy，vbus 两路 regulator
+ *   6. rkweb : rkdev-web 控制节点（targets = mmc0, usb0, ufs；self 默认 mmc0）
+ *
+ * SoC 级的增补（sdhci/sdmmc/uart0/gpio/saradc 的 bootph、adc-keys、sfc0、
+ * sata0 等）在 arch/arm/dts/rk3576-u-boot.dtsi 里，U-Boot 的构建会按 SoC
+ * 名称自动追加，这里不用再 include。
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+#include "rk3576.dtsi"
+
+/ {
+	model = "RK3576 GGBoom A0";
+	compatible = "rockchip,rk3576-ggboom-a0", "rockchip,rk3576";
+
+	aliases {
+		mmc0 = &sdhci;
+		mmc1 = &sdmmc;
+	};
+
+	chosen {
+		stdout-path = "serial0:1500000n8";
+	};
+
+	/*
+	 * rkweb 控制节点，board/rockchip/rkdev 按 compatible 匹配。
+	 *
+	 * 这块板只有 eMMC：idblock @0x8000、FIT @0x800000、env @0x3f0000，
+	 * U-Boot 自己就在 mmc0 的前 16MiB 里，所以 self 必须指向 mmc0
+	 * （默认 RKWEB_SELF_ID 就是 mmc0，这里写明）。保护区用 rkweb_layout.h
+	 * 里生成的默认区间：0x8000..0x1000000 整段 loader 区 + env。
+	 * 网页上把"写自身"打开时才允许覆盖 U-Boot。
+	 */
+	rkdev-web {
+		bootph-all;
+		compatible = "rkdev,web";
+		targets = "mmc0", "usb0", "ufs";
+		port = <80>;
+		window = <0x100000>;
+		self = "mmc0";
+	};
+
+	vcc5v_dcin: vcc5v-dcin {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v_dcin";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+	};
+
+	vcc_sys: vcc5v0-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_sys";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		vin-supply = <&vcc5v_dcin>;
+	};
+
+	vcc5v0_device: vcc5v0-device {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_device";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		vin-supply = <&vcc5v_dcin>;
+	};
+
+	vcc5v0_host: vcc5v0-host {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_host";
+		regulator-boot-on;
+		regulator-always-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&gpio0 RK_PC7 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc5v0_device>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_host_pwren>;
+	};
+
+	vbus5v0_typec: vbus5v0-typec {
+		compatible = "regulator-fixed";
+		regulator-name = "vbus5v0_typec";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&gpio1 RK_PC1 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc5v0_device>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_otg0_pwren>;
+	};
+};
+
+&pinctrl {
+	usb {
+		usb_host_pwren: usb-host-pwren {
+			rockchip,pins = <0 RK_PC7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		usb_otg0_pwren: usb-otg0-pwren {
+			rockchip,pins = <1 RK_PC1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+/* 调试串口：uart0（COM3，1500000n8） */
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * PMIC RK806 挂在 i2c1(0x2ac40000) 地址 0x23，电源键 PWR 接的是它的
+ * PWRON 引脚（不在 gpio 上）。rkdev.c 直接走 DM I2C 读 RK806 的中断
+ * 状态寄存器 INT_STS0(0x77) 的 PWRON_FALL/RISE 位实现“长按 2 秒进
+ * 网页刷机”；这里不挂 rk8xx 驱动，避免 U-Boot 改写 PWRON_KEY(0x76)
+ * 影响硬件的长按断电行为。
+ */
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+};
+
+/* eMMC（mmc0）：HS400，8 线，不可插拔 */
+&sdhci {
+	bus-width = <8>;
+	no-sdio;
+	no-sd;
+	non-removable;
+	max-frequency = <200000000>;
+	mmc-hs400-1_8v;
+	mmc-hs400-enhanced-strobe;
+	status = "okay";
+};
+
+/*
+ * 板载唯一 RJ45 接在 gmac1(2a230000)，PHY 是 YT8521（地址 0）。
+ * 与内核 dts 保持同一组 pinctrl / delay / 复位脚。
+ */
+&gmac1 {
+	phy-mode = "rgmii-rxid";
+	clock_in_out = "output";
+
+	snps,reset-gpio = <&gpio0 RK_PC5 GPIO_ACTIVE_LOW>;
+	snps,reset-active-low;
+	snps,reset-delays-us = <0 20000 100000>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&eth1m0_miim
+		     &eth1m0_tx_bus2
+		     &eth1m0_rx_bus2
+		     &eth1m0_rgmii_clk
+		     &eth1m0_rgmii_bus>;
+
+	tx_delay = <0x1a>;
+	phy-handle = <&rgmii_phy1>;
+	status = "okay";
+};
+
+&mdio1 {
+	rgmii_phy1: ethernet-phy@0 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x0>;
+	};
+};
+
+/* USB：drd0/drd1 都做 host，供 U 盘启动和网页刷机后的 USB 目标使用 */
+&u2phy0 {
+	status = "okay";
+};
+
+&u2phy1 {
+	status = "okay";
+};
+
+&u2phy0_otg {
+	status = "okay";
+};
+
+&u2phy1_otg {
+	status = "okay";
+};
+
+&usbdp_phy {
+	status = "okay";
+};
+
+&usb_drd0_dwc3 {
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usb_drd1_dwc3 {
+	dr_mode = "host";
+	status = "okay";
+};

@@ -31,6 +31,19 @@ int rockchip_show_bmp(const char *bmp)
 }
 #endif
 
+#if !CONFIG_IS_ENABLED(VIDEO)
+/*
+ * 没开 CONFIG_VIDEO 的板子（比如 GGBoom A0 / RK3576 首版）没有
+ * drivers/video/video-uclass.c，video_sync() 不参与链接。运行期
+ * fb_dev == NULL 时 fb_ok() 直接返回 false，走不到 video_sync()，
+ * 给个空实现只是为了链接过得去。
+ */
+int video_sync(struct udevice *vid, bool force)
+{
+	return -ENOSYS;
+}
+#endif
+
 #define FB_FONT_W	8
 #define FB_FONT_H	16
 
@@ -197,7 +210,8 @@ void rkweb_fb_init(void)
 	dev = NULL;
 	uclass_first_device(UCLASS_VIDEO, &dev);
 	if (!dev) {
-		printf("rkweb: no video device, HDMI stays dark\n");
+		/* 本板 U-Boot 没配显示，属于正常情况，不刷串口日志 */
+		debug("rkweb: no video device, HDMI stays dark\n");
 		return;
 	}
 

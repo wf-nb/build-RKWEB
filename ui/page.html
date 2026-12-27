@@ -231,12 +231,12 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
       <div class="chk">
         <input type="checkbox" id="scanmmc">
         <label for="scanmmc">进入网页时只扫描 eMMC / TF 卡<br>
-          <span class="hint" style="margin:0">跳过 U 盘、NVMe、SATA 的枚举，进页面快很多；要刷这些设备时取消勾选，或点上方“重新扫描设备”当场全扫一遍。</span></label>
+          <span class="hint" style="margin:0">跳过 U 盘、NVMe、UFS、SATA 的枚举，进页面快很多；要刷这些设备时取消勾选，或点上方“重新扫描设备”当场全扫一遍。</span></label>
       </div>
       <div class="chk">
         <input type="checkbox" id="usbkb" checked>
         <label for="usbkb">需要外接键盘<br>
-          <span class="hint" style="margin:0">开机等键的 3 秒里先跑一次 usb start。按 <code>F12</code> 进启动项菜单（大屏上选 TF 卡 / eMMC / USB / NVMe / SATA / 网页刷机，键盘上下任意键换项、回车确认），按其它任意键直接进网页刷机。代价是多花 1～2 秒，U 盘也会顺带枚举出来。</span></label>
+          <span class="hint" style="margin:0">开机等键的 3 秒里先跑一次 usb start。按 <code>F12</code> 进启动项菜单（大屏上选 TF 卡 / eMMC / USB / NVMe / UFS / SATA / 网页刷机，键盘上下任意键换项、回车确认），按其它任意键直接进网页刷机。代价是多花 1～2 秒，U 盘也会顺带枚举出来。</span></label>
       </div>
       <div class="chk">
         <input type="checkbox" id="pwrkey" checked>
@@ -251,7 +251,7 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
       <div class="chk">
         <input type="checkbox" id="netboot" checked>
         <label for="netboot">网络魔术包启动（UDP 广播）<br>
-          <span class="hint" style="margin:0">开机加载网口后监听 UDP 7777，用 Windows 端 <code>RKWEB-MagicBoot.exe</code> 发送 <code>RKWEB2:&lt;启动项&gt;</code> 广播，可进网页刷机或直接从 TF 卡 / eMMC / USB / NVMe / SATA 启动；默认开启，关闭后开机不再监听网络魔术包。</span></label>
+          <span class="hint" style="margin:0">开机加载网口后监听 UDP 7777，用 Windows 端 <code>RKWEB-MagicBoot.exe</code> 发送 <code>RKWEB2:&lt;启动项&gt;</code> 广播，可进网页刷机或直接从 TF 卡 / eMMC / USB / NVMe / UFS / SATA 启动；默认开启，关闭后开机不再监听网络魔术包。</span></label>
       </div>
       <div class="chk" style="margin-top:14px">
         <input type="checkbox" id="fallback" checked>
@@ -267,7 +267,7 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
           <option value="menu">打开启动项菜单（屏幕上选引导设备）</option>
         </select>
       </div>
-      <div class="hint" style="margin-top:6px">选 Loader 后按键会让设备停在 rockusb 下载模式，RKDevTool 显示 Loader；MaskROM 连 U-Boot 都不加载，工具显示 MaskROM，用于救砖；选启动项菜单则在大屏上列出 TF 卡 / eMMC / USB / NVMe / SATA / 网页刷机，短按换项、长按确认。不按键则照常按启动顺序引导。</div>
+      <div class="hint" style="margin-top:6px">选 Loader 后按键会让设备停在 rockusb 下载模式，RKDevTool 显示 Loader；MaskROM 连 U-Boot 都不加载，工具显示 MaskROM，用于救砖；选启动项菜单则在大屏上列出 TF 卡 / eMMC / USB / NVMe / UFS / SATA / 网页刷机，短按换项、长按确认。不按键则照常按启动顺序引导。</div>
       <div class="hint">这些项都写在板卡 eMMC 的 U-Boot 环境区，掉电保持；整包刷写会恢复默认。</div>
     </div>
 
@@ -1749,6 +1749,7 @@ const BOOT_CLASSES = [
   { k: 'mmc1', name: 'TF 卡', desc: 'SD / TF 卡槽（mmc1），没插卡时自动跳过' },
   { k: 'usb', name: 'USB', desc: 'U 盘 / USB 移动硬盘，轮到它时先跑一次 usb start' },
   { k: 'nvme', name: 'NVMe', desc: 'M.2 PCIe 固态，轮到它时先 pci enum + nvme scan' },
+  { k: 'ufs', name: 'UFS', desc: 'UFS 闪存（底板 UFS 座），走 scsi 扫描' },
   { k: 'scsi', name: 'SATA', desc: 'SATA 硬盘，走 scsi 扫描' },
 ];
 
