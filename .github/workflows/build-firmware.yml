@@ -1,0 +1,206 @@
+#============================================================================================
+# rkweb GitHub Actions 构建固件
+#   - 手动触发：Actions -> Build rkweb firmware -> Run workflow，可选单板或全部板子
+#   - 推送标签（v* / rkweb-*）：自动编译全部板子并发布到 Releases
+#   - 产物同时上传到 Actions artifacts（rkweb-<板名>.zip），Release 里附 SHA256SUMS.txt
+# 参考 ophub/amlogic-s9xxx-openwrt 的 Actions 使用方式（workflow_dispatch + matrix + Releases）
+#============================================================================================
+
+name: Build rkweb firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "选择要编译的板子（all 表示 board/*/* 全部板子）"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - rk3568/nsy-g68-plus
+          - rk3576/ggboom-a0
+          - rk3576/demo
+          - rk3588/aiot3588a
+          - rk3588/dc-a588
+          - rk3588/telpo-v15b
+          - rk3588/x0
+          - rk3588/x10
+      release:
+        description: "发布到 GitHub Releases（关闭则只在 Actions artifacts 中下载）"
+        required: false
+        default: true
+        type: boolean
+      tag:
+        description: "Release 标签名（留空自动生成 rkweb-日期-时间；推送标签触发时使用标签名）"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+      - "rkweb-*"
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      do_release: ${{ steps.meta.outputs.do_release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build board matrix
+        id: matrix
+        shell: bash
+        run: |
+          want="${{ inputs.board || 'all' }}"
+          if [[ "$want" == "all" ]]; then
+            mapfile -t boards < <(find board -mindepth 3 -maxdepth 3 -name board.conf -printf '%h\n' | sed 's#^board/##' | sort)
+          else
+            if [[ ! -f "board/$want/board.conf" ]]; then
+              echo "::error::未知板子: $want"
+              exit 1
+            fi
+            boards=("$want")
+          fi
+          if [[ "${#boards[@]}" -eq 0 ]]; then
+            echo "::error::没有找到任何 board/*/*/board.conf"
+            exit 1
+          fi
+          json='{"include":['
+          sep=''
+          for b in "${boards[@]}"; do
+            slug="${b//\//-}"
+            json+="${sep}{\"board\":\"$b\",\"slug\":\"$slug\"}"
+            sep=','
+          done
+          json+=']}'
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "将编译以下板子："
+          printf '  - %s\n' "${boards[@]}"
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            do_release=true
+          elif [[ "${{ inputs.release }}" == "true" ]]; then
+            tag="${{ inputs.tag }}"
+            [[ -n "$tag" ]] || tag="rkweb-$(date -u +%Y%m%d-%H%M%S)"
+            do_release=true
+          else
+            tag=""
+            do_release=false
+          fi
+          {
+            echo "release_tag=$tag"
+            echo "do_release=$do_release"
+          } >> "$GITHUB_OUTPUT"
+          echo "release_tag=$tag do_release=$do_release"
+
+  build:
+    needs: setup
+    runs-on: ubuntu-22.04
+    name: build-${{ matrix.slug }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -y update
+          sudo apt-get -y install --no-install-recommends \
+            build-essential bison flex device-tree-compiler swig \
+            python3-dev python3-setuptools libssl-dev uuid-dev bc lz4 \
+            libncurses-dev rsync pkg-config \
+            dos2unix xz-utils ca-certificates curl
+
+      - name: Restore ARM toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: work/prebuilts/gcc/linux-x86/aarch64/gcc-arm-10.3-2021.07-x86_64-aarch64-none-linux-gnu
+          key: rkweb-toolchain-${{ runner.os }}-${{ hashFiles('deps.lock') }}
+
+      - name: Prepare ARM toolchain
+        shell: bash
+        run: ./tools/get-toolchain.sh
+
+      - name: Build ${{ matrix.board }}
+        shell: bash
+        run: ./build.sh "${{ matrix.board }}"
+
+      - name: Collect artifacts
+        id: collect
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp -f out/*.img dist/
+          (cd dist && sha256sum *.img | tee SHA256SUMS.txt)
+          {
+            echo "### ${{ matrix.board }}"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rkweb-${{ matrix.slug }}
+          path: dist/*.img
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: [setup, build]
+    if: needs.setup.outputs.do_release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: rkweb-*
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum *.img | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.setup.outputs.release_tag }}
+          name: rkweb firmware ${{ needs.setup.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.img
+            dist/SHA256SUMS.txt
