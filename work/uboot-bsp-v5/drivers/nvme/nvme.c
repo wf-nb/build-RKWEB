@@ -17,6 +17,7 @@
 #include <dm/device-internal.h>
 #include <pci.h>
 #include <linux/compat.h>
+#include <linux/ioport.h>
 #include <bouncebuf.h>
 
 #include "nvme.h"
@@ -33,7 +34,12 @@ static struct nvme_dev *nvme_gdev;
 int nvme_dev_state(char *buf, int len)
 {
 	struct nvme_dev *dev = nvme_gdev;
+	struct udevice *ctlr;
+	struct resource res;
+	void __iomem *dbi = NULL, *apb = NULL;
 	u32 vid = 0xdeadbeef, cmd = 0xdeadbeef, bar0 = 0xdeadbeef;
+	u32 lnk = 0xffffffffu, ltssm = 0xffffffffu;
+	int n;
 
 	if (!dev || !dev->udev)
 		return snprintf(buf, len, "no-nvme");
@@ -43,15 +49,30 @@ int nvme_dev_state(char *buf, int len)
 	dm_pci_read_config32(dev->udev, 0x10, &bar0);
 
 	/*
-	 * 这里原来硬编码读 0xfe170080 / 0xfe170300 两个 PCIe APB 寄存器，
-	 * 是当初只开 pcie2x1 排查时留下的地址。三条控制器全启之后，
-	 * 这块 APB 在本板不可访问，一次 readl 就是外部异常（SEA），
-	 * 直接把 nvme_init 打死在 "Synchronous Abort"。
-	 * 链路状态由 PCIe 控制器驱动在 link up 时打印，这里只留 PCI 配置
-	 * 空间和 NVMe 自己的 CSTS，都走已映射的 BAR。
+	 * 链路状态 / LTSSM 属于上游 RC 控制器私有寄存器，基址随实际
+	 * 挂接的控制器而定。沿 PCI 设备反查所属控制器节点，按 DTB
+	 * reg-names 取 DBI / APB 基址，不在此写死具体控制器地址；
+	 * 取不到时留 0xffffffff，不访问未映射区域。
 	 */
-	return snprintf(buf, len, "vid %04x cmd %04x bar0 %08x csts %08x",
-			vid & 0xffff, cmd & 0xffff, bar0, readl(&dev->bar->csts));
+	ctlr = pci_get_controller(dev->udev);
+	if (ctlr) {
+		if (!dev_read_resource_byname(ctlr, "pcie-dbi", &res) ||
+		    !dev_read_resource_byname(ctlr, "dbi", &res))
+			dbi = (void __iomem *)(ulong)res.start;
+		if (!dev_read_resource_byname(ctlr, "pcie-apb", &res) ||
+		    !dev_read_resource_byname(ctlr, "apb", &res))
+			apb = (void __iomem *)(ulong)res.start;
+	}
+
+	if (dbi)
+		lnk = readl(dbi + 0x80);
+	if (apb)
+		ltssm = readl(apb + 0x300);
+
+	n = snprintf(buf, len, "vid %04x cmd %04x bar0 %08x csts %08x lnk %08x ltssm %x",
+		 vid & 0xffff, cmd & 0xffff, bar0, readl(&dev->bar->csts),
+		 lnk, ltssm);
+	return n;
 }
 
 u32 nvme_alive(void)
@@ -550,9 +571,10 @@ int nvme_identify(struct nvme_dev *dev, unsigned nsid,
 				dma_addr + sizeof(struct nvme_id_ctrl));
 
 	ret = nvme_submit_admin_cmd(dev, &c, NULL);
-	if (!ret)
+	if (!ret) {
 		invalidate_dcache_range(dma_addr,
 					dma_addr + sizeof(struct nvme_id_ctrl));
+	}
 
 	return ret;
 }
@@ -838,6 +860,13 @@ static int nvme_blk_probe(struct udevice *udev)
 	return 0;
 }
 
+/* 数据缓冲按控制器页大小(4K)对齐：该 DRAM-less NVMe 对 PRP1 页内偏移敏感，
+ * 仅 64B(ARCH_DMA_MINALIGN) 对齐不足以通过，非 4K 对齐时走 4K 对齐 bounce。 */
+static int nvme_buf_page_aligned(struct bounce_buffer *state)
+{
+	return !((ulong)state->user_buffer & (4096 - 1));
+}
+
 static ulong nvme_blk_rw(struct udevice *udev, lbaint_t blknr,
 			 lbaint_t blkcnt, void *buffer, bool read)
 {
@@ -864,7 +893,9 @@ static ulong nvme_blk_rw(struct udevice *udev, lbaint_t blknr,
 	else
 		bb_flags = GEN_BB_READ;
 
-	ret = bounce_buffer_start(&bb, buffer, total_len, bb_flags);
+	ret = bounce_buffer_start_extalign(&bb, buffer, total_len, bb_flags,
+					   dev->page_size,
+					   nvme_buf_page_aligned);
 	if (ret)
 		return -ENOMEM;
 	temp_buffer = (unsigned long)bb.bounce_buffer;
@@ -949,6 +980,10 @@ int nvme_init(struct udevice *udev)
 	ndev->udev = udev;
 	nvme_gdev = ndev;
 	INIT_LIST_HEAD(&ndev->namespaces);
+	if (!ndev->bar) {
+		printf("nvme: %s has no mapped BAR, skip\n", udev->name);
+		return -ENODEV;
+	}
 	if (readl(&ndev->bar->csts) == -1) {
 		ret = -ENODEV;
 		printf("Error: %s: Out of memory!\n", udev->name);

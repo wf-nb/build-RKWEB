@@ -40,6 +40,15 @@
 #include "rkweb.h"
 #include "rkweb_layout.h"
 
+/*
+ * SMDT MCU watchdog keep-alive.  On boards with the STM8S00K3 companion MCU
+ * (CONFIG_SMDT_MCU) the driver provides the strong symbol; everywhere else
+ * this weak no-op is used so long web-flash sessions do not fail to link.
+ */
+void __weak smdtmcu_feed(void) { }
+
+static ulong mcu_feed_at;
+
 struct rkweb g_rkweb;
 struct rkweb_job g_job;
 
@@ -624,48 +633,27 @@ static void rkweb_magic_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
  * 所以拿不到真实 IP 时给一个链路本地地址 169.254.1.1/16 把协议栈拉起来，
  * 广播包照样能收到；ACK 发不出去也不影响进入刷机，进去后 rkweb 会重新 DHCP。
  */
-static int rkweb_magic_ensure_ip(void)
+static void rkweb_magic_listen_ip(void)
 {
-	char ipbuf[32];
-	const char *ip;
 	const char *dhcpenv = env_get("rkweb_dhcp");
 	const char *sip = env_get("rkweb_addr");
-	int i;
 
-	/* 静态 IP 配置优先 */
 	if (dhcpenv && *dhcpenv == '0' && sip && *sip) {
 		env_set("ipaddr", sip);
 		if (!env_get("netmask"))
 			env_set("netmask", "255.255.255.0");
 		printf("rkweb: magic listener static ip %s\n", sip);
-		return 0;
+		return;
 	}
 
-	/* 有界 DHCP：最多 2 次，失败也不阻塞后面的广播监听 */
-	mdelay(600);
-	for (i = 1; i <= 2; i++) {
-		printf("rkweb: magic DHCP %d/2 ...\n", i);
-		env_set("ipaddr", "");
-		run_command("dhcp", 0);
-		ip = rkweb_ipaddr(ipbuf, sizeof(ipbuf));
-		if (ip && *ip && strcmp(ip, "0.0.0.0")) {
-			printf("rkweb: magic listener ip %s\n", ip);
-			return 0;
-		}
-		mdelay(500);
-	}
-
-	/* DHCP 失败：env 里若还留着有效地址就用，否则用链路本地兜底 */
-	ip = env_get("ipaddr");
-	if (ip && *ip && strcmp(ip, "0.0.0.0")) {
-		printf("rkweb: magic listener keep env ip %s\n", ip);
-		return 0;
-	}
-
-	env_set("ipaddr", "169.254.1.1");
+	/*
+	 * 监听阶段不做阻塞 DHCP：UDP 广播监听不依赖本网段有效地址，
+	 * 先配链路本地兜底地址让 netif 有合法地址；命中后由
+	 * rkweb_serve() 重新按静态 / DHCP 取 IP。
+	 */
+	if (!env_get("ipaddr") || !strcmp(env_get("ipaddr"), "0.0.0.0"))
+		env_set("ipaddr", "169.254.1.1");
 	env_set("netmask", "255.255.0.0");
-	printf("rkweb: magic listener: no DHCP, fallback link-local 169.254.1.1\n");
-	return 0;
 }
 
 
@@ -691,7 +679,7 @@ int rkweb_magic_listen(ulong timeout_ms)
 	}
 
 	/* 无论有没有拿到 IP 都继续监听广播 */
-	rkweb_magic_ensure_ip();
+	rkweb_magic_listen_ip();
 
 	net_lwip_set_current();
 	netif = net_lwip_new_netif(eth);
@@ -764,12 +752,12 @@ int rkweb_serve(void)
 	 */
 	{
 		/*
-		 * rkweb_prescan=mmc：进页面时只枚举 eMMC/TF，跳过 pci enum 和
+		 * 未设置或 rkweb_prescan=mmc：进页面时只枚举 eMMC/TF，跳过 pci enum 和
 		 * usb reset 那段等待；要 U 盘/NVMe/SATA 时网页上点“重新扫描设备”。
 		 */
 		const char *ps = env_get("rkweb_prescan");
 
-		rkweb_target_scan((ps && !strcmp(ps, "mmc")) ? "mmc" : NULL);
+		rkweb_target_scan((!ps || !strcmp(ps, "mmc")) ? "mmc" : NULL);
 	}
 	/* usb reset 结束时 phy 会关 VBUS，扫完再拉一次 */
 	rkweb_usb_vbus_refresh();
@@ -871,6 +859,7 @@ int rkweb_serve(void)
 
 	w->running = true;
 	start = get_timer(0);
+	mcu_feed_at = start;
 	rkweb_touch();
 	printf("rkweb: ready at http://%s/  (Ctrl+C to leave)\n", w->ip);
 
@@ -880,6 +869,13 @@ int rkweb_serve(void)
 		w->rx_poll++;
 		if (rx > 0)
 			w->rx_pkts += (ulong)rx;
+
+		/* Keep the SMDT companion-MCU watchdog fed while serving.
+		 * ~1s cadence is well inside the 5s vendor feed interval. */
+		if (get_timer(mcu_feed_at) >= 1000) {
+			smdtmcu_feed();
+			mcu_feed_at = get_timer(0);
+		}
 
 		sys_check_timeouts();
 		rkweb_http_poll();

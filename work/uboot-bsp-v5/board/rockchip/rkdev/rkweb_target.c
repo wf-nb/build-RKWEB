@@ -4,6 +4,7 @@
  */
 
 #include <dm.h>
+#include <dm/device.h>
 #include <dm/device-internal.h>
 #include <dm/lists.h>
 #include <dm/uclass.h>
@@ -88,17 +89,45 @@ static bool rkweb_blk_is_ufs(struct udevice *blk)
 }
 
 /*
+ * env rkweb_scan：逗号分隔允许枚举的接口类（mmc,usb,nvme,scsi,sata），
+ * 网页上勾选用。未设置时回退 DT targets 解析出的 w->type[]。
+ * 返回 true 表示该类本次允许枚举。
+ */
+static bool rkweb_scan_enabled(const char *name)
+{
+	const char *env = env_get("rkweb_scan");
+	char buf[48];
+	char *tok;
+
+	/* env 未定义：回退 DT targets 解析出的 w->type[] */
+	if (!env)
+		return rkweb_type_enabled(name);
+
+	strlcpy(buf, env, sizeof(buf));
+	tok = strtok(buf, ",");
+	while (tok) {
+		while (*tok == ' ')
+			tok++;
+		if (!strcmp(tok, name))
+			return true;
+		tok = strtok(NULL, ",");
+	}
+	/* env 已定义但为空（全不勾选）：所有接口都跳过 */
+	return false;
+}
+
+/*
  * only 非空时只枚举这一种接口（进页面只扫 eMMC/TF 用），
- * 否则按 DT 的 targets 列表 / 默认那几种。
+ * 否则按 DT 的 targets 列表 / env rkweb_scan 过滤。
  * UFS 挂在 scsi 口上：老配置里只写了 scsi 的，也把 UFS 一并亮出来。
  */
 static bool rkweb_scan_want(const char *name, const char *only)
 {
 	if (only)
 		return !strcmp(name, only);
-	if (rkweb_type_enabled(name))
+	if (rkweb_scan_enabled(name))
 		return true;
-	return name && !strcmp(name, "ufs") && rkweb_type_enabled("scsi");
+	return name && !strcmp(name, "ufs") && rkweb_scan_enabled("scsi");
 }
 
 static void rkweb_target_add(struct rkweb_target *t, struct blk_desc *desc,
@@ -222,6 +251,9 @@ void rkweb_target_scan(const char *only)
 		struct udevice *parent;
 		int devnum;
 		int hwpart;
+		u16 vendor;	/* PCI vid，非 PCI 类为 0 */
+		u16 device;	/* PCI did，非 PCI 类为 0 */
+		u64 bytes;	/* 容量，PCI 兜底去重指纹 */
 	} seen[RKWEB_MAX_TARGETS];
 	int i, nseen = 0, usb_seq = 0;
 	bool repeat = (!only && g_scanned);
@@ -271,11 +303,26 @@ void rkweb_target_scan(const char *only)
 						continue;
 					}
 					dev = NULL;
-					br = lists_bind_fdt(gd->dm_root, node, &dev,
-							    NULL, false);
-					printf("rkweb: pcie %s bind -> %d dev %s\n",
-					       ofnode_get_name(node), br,
-					       dev ? dev->name : "(null)");
+					/*
+					 * 早期 DM 全树扫描可能已经把该 pcie 节点 bind 进
+					 * uclass；lists_bind_fdt 本身不查重，再次绑定会得到
+					 * 第二个 controller，各自 post_probe 枚举一遍总线，同一
+					 * 块 NVMe 就会出现 nvme#0 / nvme#1 两个实例。先按 ofnode
+					 * 查已有设备，命中则直接复用，不再重复绑定。
+					 */
+					if (device_find_global_by_ofnode(node, &dev))
+						dev = NULL;
+					if (!dev) {
+						br = lists_bind_fdt(gd->dm_root, node, &dev,
+								    NULL, false);
+						printf("rkweb: pcie %s bind -> %d dev %s\n",
+						       ofnode_get_name(node), br,
+						       dev ? dev->name : "(null)");
+					} else {
+						br = 0;
+						printf("rkweb: pcie %s already bound: %s\n",
+						       ofnode_get_name(node), dev->name);
+					}
 					if (dev)
 						printf("rkweb: pcie %s probe -> %d\n",
 						       dev->name, device_probe(dev));
@@ -290,6 +337,26 @@ void rkweb_target_scan(const char *only)
 				       bus->name, pr);
 			}
 			printf("rkweb: pci dev(s) %d\n", npci);
+
+			/* dump PCI windows for BAR mapping diagnostics */
+			for (uclass_first_device(UCLASS_PCI, &bus); bus;
+			     uclass_next_device(&bus)) {
+				struct pci_controller *hose = dev_get_uclass_priv(bus);
+				int ri;
+
+				if (!hose)
+					continue;
+				for (ri = 0; ri < hose->region_count; ri++) {
+					struct pci_region *r = &hose->regions[ri];
+					const char *t =
+						(r->flags & PCI_REGION_IO) ? "io" :
+						(r->flags & PCI_REGION_PREFETCH) ? "mem-pf" : "mem";
+					printf("rkweb: %s region%d [%s] bus 0x%llx phys 0x%llx "
+					       "size 0x%llx\n", bus->name, ri, t,
+					       (u64)r->bus_start, (u64)r->phys_start,
+					       (u64)r->size);
+				}
+			}
 		}
 #endif
 		if (!ifaces[i].probe)
@@ -326,19 +393,56 @@ void rkweb_target_scan(const char *only)
 			const char *pname = pdev ? pdev->name : "?";
 			bool dup = false;
 			int k, idnum = desc->devnum;
+			u64 nbytes = (u64)desc->lba * desc->blksz;
+			u16 pv = 0, pd = 0;
+
+#if CONFIG_IS_ENABLED(PCI)
+			/*
+			 * NVMe 控制器本身就是 PCI child，其 parent plat 存的是
+			 * pci_child_plat。取 vid:did 作为兜底去重指纹：总线被重复
+			 * 枚举时，同一物理盘会绑成两个控制器实例（nvme#0/#1），
+			 * 父指针和 devnum 都不同，靠上面的父指针键判不出来，但
+			 * vid:did 与容量完全一致。
+			 */
+			if (desc->uclass_id == UCLASS_NVME && pdev) {
+				struct pci_child_plat *pp =
+					dev_get_parent_plat(pdev);
+
+				if (pp) {
+					pv = pp->vendor;
+					pd = pp->device;
+				}
+			}
+#endif
 
 			/*
-			 * 去重键是「父设备指针 + devnum + hwpart」。多个 U 盘在 DM 里
-			 * 都叫 usb_mass_storage，每个盘的第一 LUN devnum 也都是 0，
-			 * 按父设备名去重会把第二个及以后的 U 盘全部当成重复丢掉。
+			 * 去重键：MMC 的 devnum 是控制器序号、每个控制器唯一，按
+			 * devnum+hwpart 判重即可（同一控制器在 DM 里可能出现两个
+			 * 设备实例）；USB/NVMe/SCSI 的 devnum 每块盘都从 0 起，仍需
+			 * 带上父设备指针，避免把第二块及以后的盘误判成重复。
 			 */
-			for (k = 0; k < nseen; k++)
-				if (seen[k].parent == pdev &&
-					seen[k].devnum == desc->devnum &&
-					seen[k].hwpart == desc->hwpart) {
+			for (k = 0; k < nseen; k++) {
+				if (seen[k].devnum != desc->devnum ||
+					seen[k].hwpart != desc->hwpart)
+					continue;
+				if (desc->uclass_id == UCLASS_MMC ||
+					seen[k].parent == pdev) {
 					dup = true;
 					break;
 				}
+			}
+
+			/* PCI/NVMe 兜底：同 vid:did 且容量相同，视为重复实例 */
+			if (!dup && pv) {
+				for (k = 0; k < nseen; k++) {
+					if (seen[k].vendor == pv &&
+					    seen[k].device == pd &&
+					    seen[k].bytes == nbytes) {
+						dup = true;
+						break;
+					}
+				}
+			}
 
 			/*
 			 * 生成唯一 id。devnum 不保证跨设备唯一：NVMe 每块盘的命名空间号
@@ -367,8 +471,8 @@ void rkweb_target_scan(const char *only)
 					usb_seq = idnum + 1;
 			}
 
-			printf("rkweb: blk %s parent %s devnum %d lba %llu hwpart %d%s\n",
-			       dev->name, pname, desc->devnum,
+			printf("rkweb: blk %s dev=%p parent %s(%p) devnum %d lba %llu hwpart %d%s\n",
+			       dev->name, dev, pname, pdev, desc->devnum,
 			       (unsigned long long)desc->lba, desc->hwpart,
 			       dup ? " (duplicate, ignored)" : "");
 
@@ -380,6 +484,9 @@ void rkweb_target_scan(const char *only)
 				seen[nseen].parent = pdev;
 				seen[nseen].devnum = desc->devnum;
 				seen[nseen].hwpart = desc->hwpart;
+				seen[nseen].vendor = pv;
+				seen[nseen].device = pd;
+				seen[nseen].bytes = nbytes;
 				nseen++;
 			}
 
