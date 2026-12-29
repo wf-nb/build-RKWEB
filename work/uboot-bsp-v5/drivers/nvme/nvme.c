@@ -29,6 +29,7 @@
 #define NVME_CQ_ALLOCATION	ALIGN(NVME_CQ_SIZE(NVME_Q_DEPTH), \
 				      ARCH_DMA_MINALIGN)
 static char nvme_last_err[320];
+static u8 nvme_last_opcode;
 static struct nvme_dev *nvme_gdev;
 
 int nvme_dev_state(char *buf, int len)
@@ -258,10 +259,12 @@ static int nvme_submit_sync_cmd(struct nvme_queue *nvmeq,
 	u16 head = nvmeq->cq_head;
 	u16 phase = nvmeq->cq_phase;
 	u16 status;
+	u16 raw_status;
 	ulong start_time;
 	ulong timeout_us = timeout * 100000;
 
 	cmd->common.command_id = nvme_get_cmd_id();
+	nvme_last_opcode = cmd->common.opcode;
 	nvme_submit_cmd(nvmeq, cmd);
 
 	start_time = timer_get_us();
@@ -281,13 +284,19 @@ static int nvme_submit_sync_cmd(struct nvme_queue *nvmeq,
 	if (ops && ops->complete_cmd)
 		ops->complete_cmd(nvmeq, cmd);
 
+	raw_status = status;
 	status >>= 1;
 	if (status) {
+		struct nvme_completion *cqe = &nvmeq->cqes[head];
+
 		snprintf(nvme_last_err, sizeof(nvme_last_err),
 			 "nvme: opcode 0x%02x status 0x%x qid %d",
 			 cmd->common.opcode, status, nvmeq->qid);
-		printf("ERROR: status = %x, phase = %d, head = %d\n",
-		       status, phase, head);
+		printf("ERROR: op 0x%02x cid %u status 0x%x raw 0x%x cqe_cid %u sqid %u sqhead %u qid %u phase %d head %d\n",
+		       cmd->common.opcode, le16_to_cpu(cmd->common.command_id),
+		       status, raw_status, cqe->command_id,
+		       le16_to_cpu(cqe->sq_id), le16_to_cpu(cqe->sq_head),
+		       nvmeq->qid, phase, head);
 		status = 0;
 		if (++head == nvmeq->q_depth) {
 			head = 0;
@@ -701,8 +710,18 @@ static int nvme_setup_io_queues(struct nvme_dev *dev)
 	nr_io_queues = 1;
 	result = nvme_set_queue_count(dev, nr_io_queues);
 	if (result <= 0) {
-		log_debug("Cannot set queue count (err=%dE)\n", result);
-		return result;
+		/*
+		 * 有的盘会因为固件/队列实现问题拒绝 Set Features(NUM_QUEUES)。
+		 * 复位后默认至少有 1 个 I/O 队列可用，直接跳过这一步用 1 个队列继续建；
+		 * 如果后面 Create CQ/SQ 也失败，错误打印里的 op 会指出卡在哪条命令。
+		 */
+		if (nvme_last_opcode == nvme_admin_set_features) {
+			printf("nvme: Set Features(NUM_QUEUES) rejected, continue with 1 IO queue\n");
+			result = nr_io_queues;
+		} else {
+			log_debug("Cannot set queue count (err=%dE)\n", result);
+			return result;
+		}
 	}
 
 	dev->max_qid = nr_io_queues;
