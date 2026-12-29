@@ -119,6 +119,50 @@
 };
 
 /*
+ * RK3568 每个 PCIe 控制器只有 2 个 outbound ATU 窗口（DTS 里
+ * num-ob-windows = <2>），U-Boot 的 pcie_dw_rockchip 只用 INDEX0 映射 MEM32、
+ * INDEX1 映射 CFG/IO，且 G68 没有开 CONFIG_SYS_PCI_64BIT，不能编程 INDEX2 的
+ * MEM64 窗口。
+ *
+ * 但上游 DTS 的 ranges 同时带了 MEM32（0xf2/0xf0/0xf4 段 30MB）和 MEM64
+ * （CPU 地址 0x3_40000000 / 0x3_80000000 / 0x3_00000000，1GB）两段 MEM。
+ * 没开 CONFIG_PCI_REGION_MULTI_ENTRY 时，decode_regions() 会用后解析到的 MEM64
+ * 覆盖掉 MEM32，导致 rockchip_pcie_probe() 里 priv->mem 保持全 0；驱动随后拿
+ * size=0 去编 ATU INDEX0，limit 回绕成 0xffffffff，把整个地址空间（包括
+ * 0xf0/0xf2/0xf4 的 CFG 窗口）都接管了，endpoint 配置空间只能读到 0xffff，
+ * NVMe 因此完全扫不到（链路本身是 Link up 的）。
+ *
+ * U-Boot 这边只用 30MB 的 MEM32 窗口就够了，这里把三条控制器的 ranges 覆盖
+ * 成只有 IO + MEM32；内核 DT 不受影响。
+ */
+&pcie3x1 {
+	ranges = <0x01000000 0x0 0xf2100000 0x0 0xf2100000 0x0 0x00100000>,
+		 <0x02000000 0x0 0xf2200000 0x0 0xf2200000 0x0 0x01e00000>;
+};
+
+&pcie3x2 {
+	ranges = <0x01000000 0x0 0xf0100000 0x0 0xf0100000 0x0 0x00100000>,
+		 <0x02000000 0x0 0xf0200000 0x0 0xf0200000 0x0 0x01e00000>;
+};
+
+&pcie2x1 {
+	ranges = <0x01000000 0x0 0xf4100000 0x0 0xf4100000 0x0 0x00100000>,
+		 <0x02000000 0x0 0xf4200000 0x0 0xf4200000 0x0 0x01e00000>;
+};
+
+/*
+ * U-Boot 阶段用不到 RK809：vdd_cpu 是 pwm-regulator，其余固定轨都是
+ * regulator-fixed，recovery 键走 saradc（adc-keys），和 PMIC 无关。
+ * 而 i2c0 上的 rk809@20 读 ID 寄存器 0xed 一直返回 -121（NAK），它下面 16 个
+ * regulator 子节点每次探测都会重连父设备 probe，一次开机刷 100 多行
+ * "rk8xx_read: read reg 0xed failed, ret=-121"。
+ * 只在 U-Boot 控制 DT 里关掉它，避免反复重试刷屏；内核 DT 仍保留原节点。
+ */
+&rk809 {
+	status = "disabled";
+};
+
+/*
  * 这块板没有 HDMI/eDP/DSI，VOP 在 U-Boot 里没有意义：
  * 关掉以后 rkweb_fb_init() 只会打印一行 "no video device"，交接前也不会去碰
  * VOP，省掉内核 vop2 起来时读半初始化寄存器的那类 SError。
