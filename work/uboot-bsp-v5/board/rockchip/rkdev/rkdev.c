@@ -1500,9 +1500,63 @@ static void g68_usb_clk_force(void)
 	       readl((void *)(ulong)g10), readl((void *)(ulong)g16),
 	       readl((void *)(ulong)(G68_USB3_BASE + G68_DWC3_GSNPSID)));
 }
+
+/*
+ * 冷启动时 NVMe 能正常初始化；但热重启后 PCIe 3.3V 一直没有断过，
+ * 某些 DRAM-less 盘的固件会卡在拒绝所有 admin 命令的状态
+ * （Set Features / Create CQ / Create SQ 全返回 Invalid Opcode）。
+ * 在 PCIe 控制器探测前把 vcc3v3_pcie（GPIO0_PD4）断 300ms 再上电，
+ * 给 NVMe 做一次真正的掉电复位；必须在任何 PCIe probe 之前执行。
+ */
+static void g68_pcie_power_cycle(void)
+{
+	ofnode node = ofnode_path("/vcc3v3-pcie");
+	struct dm_regulator_uclass_plat *uc;
+	struct udevice *reg;
+	bool saved_always;
+	int ret, was_on;
+
+	if (!ofnode_valid(node))
+		return;
+
+	ret = uclass_get_device_by_ofnode(UCLASS_REGULATOR, node, &reg);
+	if (ret) {
+		printf("rkweb: vcc3v3-pcie regulator not found (%d), skip power cycle\n",
+		       ret);
+		return;
+	}
+
+	uc = dev_get_uclass_plat(reg);
+	was_on = regulator_get_enable(reg);
+	saved_always = uc->always_on;
+
+	/* regulator_set_enable(false) 会拒绝 always-on，暂存后恢复 */
+	uc->always_on = false;
+	ret = regulator_set_enable(reg, false);
+	if (ret) {
+		uc->always_on = saved_always;
+		printf("rkweb: vcc3v3-pcie power off failed (%d)\n", ret);
+		return;
+	}
+
+	mdelay(300);
+	ret = regulator_set_enable(reg, true);
+	uc->always_on = saved_always;
+	if (ret) {
+		printf("rkweb: vcc3v3-pcie power on failed (%d)\n", ret);
+		return;
+	}
+
+	mdelay(100);
+	printf("rkweb: vcc3v3-pcie power cycled (was_on=%d)\n", was_on);
+}
 #else
 /* 非 RK3568：Clk 驱动自己管门控，这里什么都不用做 */
 static void g68_usb_clk_force(void)
+{
+}
+
+static void g68_pcie_power_cycle(void)
 {
 }
 #endif
@@ -1692,6 +1746,7 @@ int rk_board_late_init(void)
 {
 	rkweb_env_distro();
 	g68_usb_clk_force();
+	g68_pcie_power_cycle();
 	rkweb_usb_vbus_refresh();
 	rkweb_preboot_tune();
 	return 0;
